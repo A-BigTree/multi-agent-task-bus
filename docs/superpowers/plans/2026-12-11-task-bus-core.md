@@ -1690,7 +1690,7 @@ fn blocked_then_answered_then_resumed() {
                ("blocked", "缺接口文档", "r2"));
     s.json(&["task", "note", "j1", "路径是 docs/api.md"]);
     wait_until("附注通知", || deliver_count(&s) == 2);
-    assert_eq!(delivered(&s)[1]["text"], "[bus] j1 有新附注。运行 bus task notes j1 查看。\n");
+    assert_eq!(delivered(&s)[1]["text"], "[bus] j1 有新附注。运行 bus task notes j1 查看。");
     assert_eq!(s.json_as(Some("t2"), &["task", "notes", "j1"])[1]["text"], "路径是 docs/api.md");
     assert_eq!(s.json_as(Some("t2"), &["task", "report", "j1", "running"])["state"], "running");
     assert!(s.json_as(Some("t2"), &["task", "note", "j1", "我也不确定"]).is_object(), "持有者自己能写");

@@ -29,4 +29,4 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 状态
 
-需求讨论阶段，尚无实现。讨论的结论见 [需求讨论纪要](docs/discussions/2026-12-10-task-bus-discussion.md)。
+需求和技术设计已定，尚无实现。讨论的结论见 [需求讨论纪要](docs/discussions/2026-12-10-task-bus-discussion.md)，技术设计见 [技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)。

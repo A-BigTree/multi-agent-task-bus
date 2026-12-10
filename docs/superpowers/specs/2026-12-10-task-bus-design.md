@@ -560,8 +560,10 @@ crates/
     src/api.rs, api/types.rs  # 方法表；参数和返回类型兼作 CLI 参数和 schema
     src/server.rs             # 常驻进程：锁、socket、连接
     src/client.rs             # 连接、握手、自动拉起
-    src/runtime.rs (+ runtime/)  # 决策：建、派、领、报、等、对账
+    src/runtime.rs (+ runtime/)  # 决策：建、派、领、报、等、对账。纯规则在 runtime/rules.rs（范围与权限）和 runtime/flow.rs（流转），不碰 IO
     src/wait.rs               # bus wait
+    src/notice.rs             # 通知正文
+    src/view.rs               # 记录转成接口的输出
     src/plugin_proto.rs       # 插件协议的消息类型
     src/plugin.rs (+ plugin/) # 插件宿主：拉起、收发、重启、对账
     src/store.rs (+ store/)   # SQLite：连接、迁移、各类记录的读写

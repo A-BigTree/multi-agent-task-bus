@@ -249,6 +249,8 @@ pub enum Error {
     NotFound(String),
     #[error("参数不合法：{0}")]
     InvalidParams(String),
+    #[error("用法不对：{0}")]
+    Usage(String),
     #[error("{message}")]
     Conflict {
         kind: &'static str,
@@ -276,6 +278,7 @@ impl Error {
         match self {
             Error::NotFound(message) => RpcError::new("not_found", message, ""),
             Error::InvalidParams(message) => RpcError::new("invalid_params", message, ""),
+            Error::Usage(message) => RpcError::new("usage", message, ""),
             Error::Conflict {
                 kind,
                 message,

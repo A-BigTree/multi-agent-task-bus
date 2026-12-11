@@ -10,7 +10,7 @@ use std::io::Read as _;
 use crate::api;
 use crate::api::types::{
     AgentCreateParams, TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams,
-    TaskListParams,
+    TaskListParams, TaskNextParams, TaskReportParams,
 };
 use crate::client;
 use crate::paths::Paths;
@@ -35,6 +35,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task cancel", "task.cancel"),
     ("task ls", "task.list"),
     ("task get", "task.get"),
+    ("task next", "task.next"),
+    ("task report", "task.report"),
+    ("task note", "task.note"),
+    ("task notes", "task.notes"),
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("schema", "rpc.discover"),
@@ -142,6 +146,28 @@ enum TaskAction {
     Get {
         #[command(flatten)]
         params: TaskGetParams,
+    },
+    /// 领取派给自己的下一条任务。
+    Next {
+        #[command(flatten)]
+        params: TaskNextParams,
+    },
+    /// 申报进度：running、blocked、done、failed。
+    Report {
+        #[command(flatten)]
+        params: TaskReportParams,
+    },
+    /// 在一条任务上写附注。
+    Note {
+        /// 要写附注的任务，`j1` 这样的地址。
+        id: String,
+        /// 附注的正文。
+        text: String,
+    },
+    /// 看一条任务的附注。
+    Notes {
+        /// 要看附注的任务，`j1` 这样的地址。
+        id: String,
     },
 }
 
@@ -320,6 +346,29 @@ fn run_task(action: TaskAction, json_output: bool) -> i32 {
             "task.get",
             json!({ "id": p.id, "description": p.description, "events": p.events }),
         ),
+        TaskAction::Next { .. } => ("task.next", json!({})),
+        TaskAction::Report { params: p } => {
+            // 结果要么是内联的 --result，要么从 --result-file 读（`-` 是标准
+            // 输入），读好了放进 result 送上。
+            let result = match &p.result_file {
+                Some(file) => match read_text(file) {
+                    Ok(text) => Some(text),
+                    Err(error) => return output::fail(&error, json_output),
+                },
+                None => p.result.clone(),
+            };
+            (
+                "task.report",
+                json!({
+                    "task": p.task,
+                    "state": p.state,
+                    "note": p.note,
+                    "result": result,
+                }),
+            )
+        }
+        TaskAction::Note { id, text } => ("task.note", json!({ "id": id, "text": text })),
+        TaskAction::Notes { id } => ("task.notes", json!({ "id": id })),
     };
     match client::call(&paths, method, params) {
         Ok(result) => {
@@ -355,12 +404,37 @@ fn read_text(file: &str) -> Result<String, RpcError> {
 /// `task` 命令成功结果的一行文字。
 fn task_line(method: &str, result: &Value) -> String {
     match method {
-        "task.add" | "task.dispatch" | "task.cancel" | "task.get" => format!(
-            "{} {}：{}",
-            result["id"].as_str().unwrap_or("?"),
-            task_state_label(result["state"].as_str().unwrap_or("")),
-            result["title"].as_str().unwrap_or(""),
-        ),
+        "task.add" | "task.dispatch" | "task.cancel" | "task.get" | "task.report" | "task.note" => {
+            format!(
+                "{} {}：{}",
+                result["id"].as_str().unwrap_or("?"),
+                task_state_label(result["state"].as_str().unwrap_or("")),
+                result["title"].as_str().unwrap_or(""),
+            )
+        }
+        "task.next" => {
+            if result.is_null() {
+                return "没有派给你的任务".to_owned();
+            }
+            next_line(result)
+        }
+        "task.notes" => {
+            let list = result.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                return "没有附注".to_owned();
+            }
+            list.iter()
+                .map(|n| {
+                    format!(
+                        "#{} {}：{}",
+                        n["id"],
+                        n["author"].as_str().unwrap_or("人"),
+                        n["text"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("；")
+        }
         "task.list" => {
             let list = result.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
@@ -380,6 +454,23 @@ fn task_line(method: &str, result: &Value) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// `task next` 的人看输出（设计第 8 节）：编号、标题、简述、状态、全文，
+/// 末尾是一段固定的申报说明，执行 Agent 不必另找手册。
+fn next_line(result: &Value) -> String {
+    let id = result["id"].as_str().unwrap_or("?");
+    format!(
+        "{}  {}\n简要描述：{}\n状态：{}\n--- 全文 ---\n{}\n--- 怎么申报 ---\n\
+         bus task report {id} done --result-file <文件>     做完了\n\
+         bus task report {id} blocked --note \"卡在哪\"     卡住了，等主控在任务上写附注\n\
+         bus task report {id} failed --note \"原因\"     做不成",
+        id,
+        result["title"].as_str().unwrap_or(""),
+        result["summary"].as_str().unwrap_or(""),
+        task_state_label(result["state"].as_str().unwrap_or("")),
+        result["description"].as_str().unwrap_or(""),
+    )
 }
 
 /// JSON 里 snake_case 的任务状态换成给人看的词。

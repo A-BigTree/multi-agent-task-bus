@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use crate::api::types::{AgentCreateParams, TaskAddParams};
+use crate::api::types::{AgentCreateParams, TaskAddParams, TaskReportParams};
 use crate::config::Config;
 use crate::model::{
     Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, TaskState, agent_addr, now_ms,
@@ -16,13 +16,13 @@ use crate::model::{
 };
 use crate::notice;
 use crate::paths::Paths;
-use crate::plugin::{Host, PluginState};
+use crate::plugin::{Host, Incoming, PluginState};
 use crate::plugin_proto::{
     DeliverParams, IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams,
 };
 use crate::runtime::rules::Target;
 use crate::store::{AgentDraft, Change, Snapshot, Store, TaskDraft};
-use crate::view::{AgentView, KindView, TaskDetailView, TaskView};
+use crate::view::{AgentView, KindView, NoteView, TaskDetailView, TaskView};
 
 /// 常驻进程的核心：账本、配置、插件宿主都在手上。
 ///
@@ -56,14 +56,17 @@ struct Claim {
 impl Core {
     /// 打开账本、拉起插件宿主。常驻进程起步时调一次。
     ///
-    /// 插件的通知这一版不消费（宿主自己记日志），等对账的后台任务来接。
-    pub async fn open(paths: &Paths, config: &Config) -> Result<Arc<Core>, Error> {
+    /// 宿主收到的插件通知跟着返回值一起出去：常驻进程拿住 `Arc<Core>`
+    /// 起一个后台任务消费它（`Gone` 记实例没了，其余记日志）。
+    pub async fn open(
+        paths: &Paths,
+        config: &Config,
+    ) -> Result<(Arc<Core>, tokio::sync::mpsc::UnboundedReceiver<Incoming>), Error> {
         let store = Store::open(&paths.db)
             .await
             .map_err(|error| Error::Store(format!("打不开账本：{error}")))?;
         let (plugins, incoming) = Host::start(config, &paths.root, &paths.logs);
-        drop(incoming);
-        Ok(Arc::new_cyclic(|self_ref| Core {
+        let core = Arc::new_cyclic(|self_ref| Core {
             store,
             paths: paths.clone(),
             config: config.clone(),
@@ -73,7 +76,8 @@ impl Core {
             wake: tokio::sync::Notify::new(),
             delivering: std::sync::Mutex::new(BTreeSet::new()),
             self_ref: self_ref.clone(),
-        }))
+        });
+        Ok((core, incoming))
     }
 
     /// 认人（设计第 5.2 节）：看调用方环境里带着哪个插件声明的 ID 变量。
@@ -145,6 +149,14 @@ impl Core {
                 Some(id) => Ok(Caller(Some(id))),
                 None => {
                     let ok = one.ok.as_ref().expect("认领的候选带着插件的回答");
+                    // 写锁里再查一遍再落账：两个调用方同时认领同一条映射，
+                    // 不加锁会都插一遍，撞唯一索引回 internal（任务 10 的
+                    // Minor，这里收口）。
+                    let _write = self.write_lock.lock().await;
+                    let s = self.store.snapshot().await?;
+                    if let Some(a) = rules::live_agent_by_mapping(&s, &one.plugin, &ok.runtime_id) {
+                        return Ok(Caller(Some(a.id)));
+                    }
                     let agent = self
                         .store
                         .insert_agent(&AgentDraft {
@@ -302,9 +314,12 @@ impl Core {
     }
 
     /// 认领（设计第 6 节）：把 `id` 的映射换成调用方现在的终端。
-    /// 调用方名下有东西的被拒；对应着一条空记录时让位——joined 的删掉，
-    /// created 的把映射让出来、记录留着（它是总线拉起的真实例）。
+    /// 调用方名下有东西的被拒——活着创建的 Agent，或者派给它还没结束的
+    /// 任务（已经完结的不挡认领）；对应着一条空记录时让位——joined 的
+    /// 删掉，created 的把映射让出来、记录留着（它是总线拉起的真实例）。
+    /// 判定和落账整段拿住写锁，并发认领不会撞车。
     pub async fn agent_claim(&self, by: Caller, id: Id) -> Result<AgentView, Error> {
+        let _write = self.write_lock.lock().await;
         let s = self.store.snapshot().await?;
         let Some(me) = by.0 else {
             return Err(conflict(
@@ -343,7 +358,7 @@ impl Core {
             .any(|a| a.owner_id == Some(me) && a.state != AgentState::Gone)
             || s.tasks
                 .values()
-                .any(|t| t.owner_id == Some(me) || t.assignee_id == Some(me));
+                .any(|t| t.assignee_id == Some(me) && !t.state.is_end());
         if has_stuff {
             return Err(conflict(
                 "not_claimable",
@@ -540,6 +555,175 @@ impl Core {
         Ok(crate::view::task_detail(t, &s, description, notes, events))
     }
 
+    /// 领取（设计第 8 节）：拿到派给调用方的、编号最小的排队任务，转
+    /// 进行中，回它的详情（全文和附注一起给）；没有派来的就回空。
+    ///
+    /// 领取是总线拉起的执行 Agent 的事：操作者、还有自己加进来的终端
+    /// （人的主控），都领不了——人的终端要接手实例，走 `agent claim`，
+    /// 认领过去的那条记录仍然是总线拉起的。
+    pub async fn task_next(&self, by: Caller) -> Result<Option<TaskDetailView>, Error> {
+        let Some(me) = by.0 else {
+            return Err(Error::Usage(
+                "操作者不能领取任务：领取是执行 Agent 的事".into(),
+            ));
+        };
+        let detail = {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            if s.agents
+                .get(&me)
+                .is_some_and(|a| a.origin == AgentOrigin::Joined)
+            {
+                return Err(Error::Usage(
+                    "这个终端是自己加进来的，不是总线拉起的执行 Agent，领不了任务；要接手实例，用 bus agent claim".into(),
+                ));
+            }
+            let Some(changes) = flow::claim(&s, me, now_ms()) else {
+                return Ok(None);
+            };
+            self.store.apply(&changes).await?;
+            let task_id = changes[0].task().expect("claim 的变更带着任务").id;
+            let s = self.store.snapshot().await?;
+            let t = s.tasks.get(&task_id).expect("刚领取的任务在账上");
+            let notes = self.store.notes(task_id).await?;
+            crate::view::task_detail(t, &s, t.description.clone(), notes, Vec::new())
+        };
+        Ok(Some(detail))
+    }
+
+    /// 申报（设计第 7 节）：只有持有者能报；`blocked` 的问题落成附注。
+    /// 报完对这条任务结算一遍（后继和容器跟着走），然后叫醒等待者，在
+    /// 后台给它这个实例送下一条排队任务——前一条结束了，可能该送了。
+    pub async fn task_report(
+        &self,
+        by: Caller,
+        p: &TaskReportParams,
+    ) -> Result<TaskDetailView, Error> {
+        if let Some(text) = &p.note {
+            flow::check_len("附注", text, flow::NOTE_MAX)?;
+        }
+        if let Some(text) = &p.result {
+            flow::check_len("结果", text, flow::TEXT_MAX)?;
+        }
+        let id = parse_task_addr(&p.task)?;
+        let Some(holder) = by.0 else {
+            return Err(Error::NotFound(task_addr(id)));
+        };
+        let detail = {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let changes = flow::report(
+                &s,
+                id,
+                holder,
+                p.state.into(),
+                p.note.clone(),
+                p.result.clone(),
+                now_ms(),
+            )?;
+            self.store.apply(&changes).await?;
+            let s = self.store.snapshot().await?;
+            let settled = flow::settle(&s, &[id], now_ms());
+            if !settled.is_empty() {
+                self.store.apply(&settled).await?;
+            }
+            let s = self.store.snapshot().await?;
+            let t = s
+                .tasks
+                .get(&id)
+                .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+            let notes = self.store.notes(id).await?;
+            crate::view::task_detail(t, &s, None, notes, Vec::new())
+        };
+        self.wake.notify_waiters();
+        let s = self.store.snapshot().await?;
+        if let Some(agent) = s.tasks.get(&id).and_then(|t| t.assignee_id) {
+            self.pump(agent);
+        }
+        Ok(detail)
+    }
+
+    /// 写附注（设计第 7 节）：经手人、持有者、上级、操作者都行，范围外的
+    /// 一律当不存在。写完给持有者发一条「有新附注」的通知——没有持有者
+    /// 就不发——顺带把它的送达队列往前推一格。
+    pub async fn task_note(&self, by: Caller, id: Id, text: &str) -> Result<TaskDetailView, Error> {
+        let detail = {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let change = flow::note(&s, id, by, text, now_ms())?;
+            self.store.apply(&[change]).await?;
+            let s = self.store.snapshot().await?;
+            let t = s
+                .tasks
+                .get(&id)
+                .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+            let notes = self.store.notes(id).await?;
+            crate::view::task_detail(t, &s, None, notes, Vec::new())
+        };
+        let s = self.store.snapshot().await?;
+        if let Some(holder) = s.tasks.get(&id).and_then(|t| t.assignee_id) {
+            self.tell(holder, notice::note(&task_addr(id)));
+            self.pump(holder);
+        }
+        Ok(detail)
+    }
+
+    /// 一条任务的附注，按先后排；范围外的当不存在。
+    pub async fn task_notes(&self, by: Caller, id: Id) -> Result<Vec<NoteView>, Error> {
+        let s = self.store.snapshot().await?;
+        s.tasks
+            .get(&id)
+            .filter(|_| rules::visible(&s, by.clone(), Target::Task(id)))
+            .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+        let notes = self.store.notes(id).await?;
+        Ok(crate::view::notes(&notes))
+    }
+
+    /// 插件报告一个实例没了（宿主的 [`Incoming::Gone`] 触发）：账上记成
+    /// gone，它持有的进行中、阻塞任务全部转 lost（[`flow::instance_gone`]），
+    /// 叫醒等待者。编号读不懂、账上没有这条映射、报信的插件对不上、
+    /// 或者本来就 gone，都只记一条日志不动账。
+    pub async fn on_gone(&self, plugin: &str, instance: &str, reason: &str) -> Result<(), Error> {
+        let Ok(id) = parse_agent_addr(instance) else {
+            tracing::warn!(
+                plugin = %plugin,
+                instance = %instance,
+                "gone 里的实例编号读不懂，丢掉"
+            );
+            return Ok(());
+        };
+        {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let Some(agent) = s.agents.get(&id) else {
+                tracing::warn!(plugin = %plugin, instance = %instance, "gone 的是账上没有的实例");
+                return Ok(());
+            };
+            if agent.runtime != plugin {
+                tracing::warn!(
+                    agent = %agent_addr(id),
+                    plugin = %plugin,
+                    "gone 是别的插件报的，丢掉"
+                );
+                return Ok(());
+            }
+            if agent.state == AgentState::Gone {
+                return Ok(());
+            }
+            let changes = flow::instance_gone(&s, id, reason, now_ms());
+            if !changes.is_empty() {
+                self.store.apply(&changes).await?;
+            }
+        }
+        tracing::info!(
+            agent = %instance,
+            reason = %reason,
+            "实例没了，名下的任务转丢失"
+        );
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
     /// 给一个实例把它该收的通知送过去。立刻返回，送达在后台进行
     /// （[`Core::deliver_pending`]）；派发用它触发（申报在后面的任务里
     /// 也走它），命令不等它。
@@ -548,6 +732,50 @@ impl Core {
             return; // 常驻进程正在收摊
         };
         tokio::spawn(async move { core.deliver_pending(agent_id).await });
+    }
+
+    /// 给一个实例发一条即时通知（附注的通知）：在后台送，不记账、不占
+    /// 送达登记——它和排队任务的通知是两回事，实例忙不忙都送。送不出去
+    /// 只记一条日志（它不在账上，没法重试）。实例已经不在了就什么都不做。
+    pub fn tell(&self, agent_id: Id, text: String) {
+        let Some(core) = self.self_ref.upgrade() else {
+            return; // 常驻进程正在收摊
+        };
+        tokio::spawn(async move { core.deliver_now(agent_id, text).await });
+    }
+
+    /// 即时通知的正文：看一眼实例还活着，把话交给插件送出去。
+    async fn deliver_now(&self, agent_id: Id, text: String) {
+        let (plugin, instance, runtime_id) = {
+            let Ok(s) = self.store.snapshot().await else {
+                return;
+            };
+            let Some(a) = s.agents.get(&agent_id) else {
+                return;
+            };
+            if a.state == AgentState::Gone {
+                return;
+            }
+            (
+                a.runtime.clone(),
+                agent_addr(a.id),
+                a.runtime_id.clone().unwrap_or_default(),
+            )
+        };
+        let Ok(params) = serde_json::to_value(DeliverParams {
+            instance,
+            runtime_id,
+            text,
+        }) else {
+            return;
+        };
+        if let Err(error) = self.plugins.call(&plugin, "deliver", params).await {
+            tracing::warn!(
+                agent = %agent_addr(agent_id),
+                error = %error,
+                "即时通知送不过去"
+            );
+        }
     }
 
     /// 送通知的循环（在后台任务里跑）：一条送完记账，再看下一条，

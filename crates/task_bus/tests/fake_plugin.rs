@@ -2,13 +2,16 @@
 //!
 //! 不带 `--fake-plugin <模式>` 就立刻退出 0。带上模式就按插件协议说话：
 //! stdin 一行一个请求，stdout 一行一个回复；状态都放在环境变量
-//! `FAKE_PLUGIN_DIR` 指的目录里。模式有五种：
+//! `FAKE_PLUGIN_DIR` 指的目录里。模式有六种：
 //!
 //! - `ok`：规规矩矩的插件。
 //! - `bad-version`：握手回协议 99，握手过不去。
 //! - `fail-start`：`start` 一律回 `spawn_failed`。
 //! - `blocked`：`deliver` 一律回 `blocked`（Agent 在等人点权限）。
 //! - `swallow`：`deliver` 回成功，但什么都不记。
+//! - `gone-on-file`：和 `ok` 一样，另外每 100 毫秒看一眼状态目录里有没有
+//!   `gone-<运行时 ID>`，有就发一次 `gone`（实例编号、原因 `exited`），
+//!   然后把文件删掉。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -25,10 +28,15 @@ fn main() {
         std::process::exit(0);
     };
     match mode.as_str() {
-        "ok" | "bad-version" | "fail-start" | "blocked" | "swallow" => serve(&mode),
+        "ok" | "bad-version" | "fail-start" | "blocked" | "swallow" | "gone-on-file" => {
+            if mode == "gone-on-file" {
+                std::thread::spawn(watch_gone);
+            }
+            serve(&mode);
+        }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start、blocked、swallow"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start、blocked、swallow、gone-on-file"
             );
             std::process::exit(2);
         }
@@ -36,9 +44,9 @@ fn main() {
 }
 
 /// 按模式答请求：握手报出声明的认领规则，登记一个 `echo` 种类，一条一条答。
+/// `gone-on-file` 模式另有后台线程盯状态文件，两处都经 [`write_line`] 写
+/// 标准输出（它每次上锁），谁也不挡谁。
 fn serve(mode: &str) {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     let stdin = std::io::stdin();
     let mut greeted = false;
     for line in stdin.lock().lines() {
@@ -46,13 +54,17 @@ fn serve(mode: &str) {
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // 没带 method 的行（宿主的回复混进来之类）不是请求，跳过不回。
+        let Some(method) = request["method"].as_str() else {
+            continue;
+        };
         let id = request["id"].as_u64().unwrap_or(0);
-        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let method = method.to_owned();
         let reply = match handle(mode, &method, &request["params"]) {
             Ok(ok) => json!({"id": id, "ok": ok, "error": null}),
             Err(error) => json!({"id": id, "ok": null, "error": error}),
         };
-        if write_line(&mut out, &reply).is_err() {
+        if write_line(&reply).is_err() {
             break;
         }
         if method == "hello" && !greeted {
@@ -63,8 +75,40 @@ fn serve(mode: &str) {
                     "kinds": [{"name": "echo", "summary": "假 Agent", "command": []}],
                 },
             });
-            if write_line(&mut out, &register).is_err() {
+            if write_line(&register).is_err() {
                 break;
+            }
+        }
+    }
+}
+
+/// `gone-on-file` 模式的后台线程：每 100 毫秒看一眼，哪个活着运行时有了
+/// `gone-<运行时 ID>` 文件，就发一次 `gone`（实例编号、原因 `exited`），
+/// 发出去之后把文件删掉，保证只发一次。
+fn watch_gone() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let stopped = read_state("stopped");
+        for runtime in read_state("started")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let number = runtime.strip_prefix('t').unwrap_or(runtime);
+            let instance = format!("r{number}");
+            if stopped.lines().any(|line| line.trim() == instance) {
+                continue; // 停掉的不用报
+            }
+            let file = fake_dir().join(format!("gone-{runtime}"));
+            if !file.exists() {
+                continue;
+            }
+            let gone = json!({
+                "method": "gone",
+                "params": {"instance": instance, "reason": "exited"},
+            });
+            if write_line(&gone).is_ok() {
+                let _ = std::fs::remove_file(file);
             }
         }
     }
@@ -184,7 +228,9 @@ fn append_state(name: &str, line: &str) {
     writeln!(file, "{line}").expect("状态文件写不进");
 }
 
-/// 一行 JSON 写上标准输出。写不出去就当总线没了。
-fn write_line(out: &mut impl Write, value: &Value) -> std::io::Result<()> {
+/// 一行 JSON 写上标准输出；每次上锁，让请求回复和 `gone-on-file` 的通知
+/// 错开写。写不出去就当总线没了。
+fn write_line(value: &Value) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
     writeln!(out, "{value}")
 }

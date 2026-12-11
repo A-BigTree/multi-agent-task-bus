@@ -166,13 +166,26 @@ pub fn task(t: &Task) -> TaskView {
     }
 }
 
+/// 一批附注换成视图。
+pub fn notes(notes: &[Note]) -> Vec<NoteView> {
+    notes
+        .iter()
+        .map(|n| NoteView {
+            id: n.id,
+            author: n.author_id.map(agent_addr),
+            text: n.text.clone(),
+            create_time: n.create_time,
+        })
+        .collect()
+}
+
 /// 一条任务换成详情视图。`description` 是调用方要了才带的全文；
-/// `notes` 和 `events` 是账本里查出来的原文。前置的状态从 `s` 里看。
+/// `task_notes` 和 `events` 是账本里查出来的原文。前置的状态从 `s` 里看。
 pub fn task_detail(
     t: &Task,
     s: &Snapshot,
     description: Option<String>,
-    notes: Vec<Note>,
+    task_notes: Vec<Note>,
     events: Vec<Event>,
 ) -> TaskDetailView {
     TaskDetailView {
@@ -189,15 +202,7 @@ pub fn task_detail(
                 })
             })
             .collect(),
-        notes: notes
-            .iter()
-            .map(|n| NoteView {
-                id: n.id,
-                author: n.author_id.map(agent_addr),
-                text: n.text.clone(),
-                create_time: n.create_time,
-            })
-            .collect(),
+        notes: notes(&task_notes),
         events: events
             .iter()
             .map(|e| EventView {

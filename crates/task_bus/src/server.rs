@@ -17,7 +17,7 @@ use crate::api::{self, Call};
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::platform::unix::try_lock;
-use crate::plugin::{Host, PluginState};
+use crate::plugin::{Host, Incoming, PluginState};
 use crate::rpc::{self, RpcError};
 use crate::runtime::Core;
 
@@ -67,12 +67,43 @@ async fn run(paths: Paths) -> io::Result<()> {
     api::mark_started();
     tracing::info!(pid = std::process::id(), root = %paths.root.display(), "常驻进程启动");
 
-    let core = match Core::open(&paths, &config).await {
-        Ok(core) => core,
+    let (core, mut incoming) = match Core::open(&paths, &config).await {
+        Ok((core, incoming)) => (core, incoming),
         Err(error) => return give_up(&paths, error.rpc()),
     };
     wait_until_settled(&core.plugins, &config).await;
     tracing::info!("插件都稳定了，开始接收连接");
+
+    // 宿主收到的插件通知由这个后台任务接走：Gone 记实例没了（名下的任务
+    // 转丢失）；Exited 只记日志——插件重启对账是后面任务的事；Register
+    // 也只记一笔，种类的事实来源是宿主手里的连接，不建第二份缓存。
+    let consumer = Arc::clone(&core);
+    tokio::spawn(async move {
+        while let Some(event) = incoming.recv().await {
+            match event {
+                Incoming::Gone {
+                    plugin,
+                    instance,
+                    reason,
+                } => {
+                    if let Err(error) = consumer.on_gone(&plugin, &instance, &reason).await {
+                        tracing::warn!(
+                            plugin = %plugin,
+                            instance = %instance,
+                            error = %error,
+                            "实例丢失记不进账本"
+                        );
+                    }
+                }
+                Incoming::Exited { plugin } => {
+                    tracing::warn!(plugin = %plugin, "插件进程退出了");
+                }
+                Incoming::Register { plugin, kinds } => {
+                    tracing::info!(plugin = %plugin, kinds = kinds.len(), "插件登记了种类表");
+                }
+            }
+        }
+    });
 
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     loop {

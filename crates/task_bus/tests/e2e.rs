@@ -456,3 +456,315 @@ fn cancel_lists_and_get_speak_in_addresses() {
         "给人看的输出从编号开始"
     );
 }
+
+#[test]
+fn next_claims_the_lowest_queued_task_and_says_how_to_report() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&[
+        "task",
+        "add",
+        "写接口",
+        "--summary",
+        "给订单模块补齐增删改查的 REST 接口",
+        "--to",
+        &r2,
+    ]);
+    let out = s.bus_as(Some("t2"), &["task", "next"]);
+    let text = String::from_utf8_lossy(out.stdout.as_bytes());
+    for want in [
+        "j1  写接口",
+        "简要描述：给订单模块补齐增删改查的 REST 接口",
+        "状态：进行中",
+        "--- 全文 ---",
+        "--- 怎么申报 ---",
+        "bus task report j1 done --result-file <文件>",
+    ] {
+        assert!(text.contains(want), "输出里缺 {want}：\n{text}");
+    }
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "running");
+}
+
+#[test]
+fn next_takes_tasks_in_order_and_then_says_none() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json(&["task", "add", "二", "--summary", "s2", "--to", &r2]);
+    assert_eq!(
+        s.json_as(Some("t2"), &["task", "next", "--json"])["id"],
+        "j1"
+    );
+    assert_eq!(
+        s.json_as(Some("t2"), &["task", "next", "--json"])["id"],
+        "j2"
+    );
+    let none = s.bus_as(Some("t2"), &["task", "next"]);
+    assert!(none.status.success() && none.stdout.contains("没有"));
+    assert!(s.json_as(Some("t2"), &["task", "next", "--json"]).is_null());
+    assert_eq!(
+        s.err(&["task", "next"]).1["kind"],
+        "usage",
+        "操作者不能领取"
+    );
+}
+
+#[test]
+fn a_busy_instance_gets_one_notice_at_a_time() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json(&["task", "add", "二", "--summary", "s2", "--to", &r2]);
+    assert_eq!(
+        s.json_as(Some("t2"), &["task", "next", "--json"])["id"],
+        "j1",
+        "先领队头"
+    );
+    assert_eq!(
+        s.json_as(
+            Some("t2"),
+            &["task", "report", "j1", "done", "--result", "好"]
+        )["state"],
+        "done"
+    );
+    wait_until("第二条通知", || deliver_count(&s) == 2);
+    assert!(delivered(&s)[1]["text"].as_str().unwrap().contains("j2"));
+}
+
+#[test]
+fn a_report_ends_the_task_and_keeps_the_result() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    assert_eq!(
+        s.json_as(
+            Some("t2"),
+            &["task", "report", "j1", "done", "--result", "做完了\n"]
+        )["result"],
+        "做完了\n"
+    );
+    let t = s.json(&["task", "get", "j1"]);
+    assert_eq!(
+        (t["state"].as_str().unwrap(), t["ended"].as_bool().unwrap()),
+        ("done", true)
+    );
+    assert_eq!(
+        s.err_as(Some("t2"), &["task", "report", "j1", "done"]).1["kind"],
+        "not_open",
+        "结束了就不能再申报"
+    );
+    assert_eq!(
+        s.err(&["task", "report", "j1", "failed"]).1["kind"],
+        "not_found",
+        "主控不是持有者"
+    );
+}
+
+#[test]
+fn blocked_then_answered_then_resumed() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    assert_eq!(
+        s.json_as(
+            Some("t2"),
+            &["task", "report", "j1", "blocked", "--note", "缺接口文档"]
+        )["state"],
+        "blocked"
+    );
+    let t = s.json(&["task", "get", "j1"]);
+    assert_eq!(
+        (
+            t["state"].as_str().unwrap(),
+            t["notes"][0]["text"].as_str().unwrap(),
+            t["notes"][0]["author"].as_str().unwrap()
+        ),
+        ("blocked", "缺接口文档", "r2")
+    );
+    s.json(&["task", "note", "j1", "路径是 docs/api.md"]);
+    wait_until("附注通知", || deliver_count(&s) == 2);
+    assert_eq!(
+        delivered(&s)[1]["text"],
+        "[bus] j1 有新附注。运行 bus task notes j1 查看。"
+    );
+    assert_eq!(
+        s.json_as(Some("t2"), &["task", "notes", "j1"])[1]["text"],
+        "路径是 docs/api.md"
+    );
+    assert_eq!(
+        s.json_as(Some("t2"), &["task", "report", "j1", "running"])["state"],
+        "running"
+    );
+    assert!(
+        s.json_as(Some("t2"), &["task", "note", "j1", "我也不确定"])
+            .is_object(),
+        "持有者自己能写"
+    );
+}
+
+#[test]
+fn an_outsider_can_neither_write_a_note_nor_see_the_task() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\n").unwrap();
+    s.json(&["agent", "create", "echo", "--cwd", "/repo"]); // 它在 t3
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    assert_eq!(
+        s.err_as(Some("t3"), &["task", "note", "j1", "多嘴"]).1["kind"],
+        "not_found",
+        "外人不能写"
+    );
+    assert_eq!(
+        s.err_as(Some("t3"), &["task", "get", "j1"]).1["kind"],
+        "not_found",
+        "也看不到"
+    );
+}
+
+#[test]
+fn a_parent_cannot_finish_over_unfinished_children() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\n").unwrap();
+    let r3 = s.json(&["agent", "create", "echo", "--cwd", "/repo"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.json(&[
+        "task",
+        "add",
+        "需求",
+        "--summary",
+        "做一个东西",
+        "--to",
+        &r3,
+    ]);
+    s.json(&[
+        "task",
+        "add",
+        "子任务",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        "r2",
+    ]);
+    s.json_as(Some("t3"), &["task", "next"]);
+    let (_code, err) = {
+        let out = s.bus_as(Some("t3"), &["task", "report", "j1", "done", "--json"]);
+        assert_eq!(out.status.code(), Some(9));
+        (
+            9,
+            serde_json::from_slice::<Value>(out.stderr.as_bytes()).unwrap()["error"].clone(),
+        )
+    };
+    assert_eq!(err["kind"], "children_pending");
+    assert!(err["message"].as_str().unwrap().contains("j2"));
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j2", "done"]);
+    assert_eq!(
+        s.json_as(Some("t3"), &["task", "report", "j1", "done"])["state"],
+        "done"
+    );
+}
+
+#[test]
+fn an_unheld_container_derives_its_state_from_its_children() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "需求", "--summary", "做一个东西"]);
+    s.json(&[
+        "task",
+        "add",
+        "子一",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "running");
+    s.json(&[
+        "task",
+        "add",
+        "子二",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j2", "done"]);
+    assert_eq!(
+        s.json(&["task", "get", "j1"])["state"],
+        "running",
+        "还有一个没结束"
+    );
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(
+        Some("t2"),
+        &["task", "report", "j3", "failed", "--note", "做不成"],
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "failed");
+    s.json(&["task", "add", "需求二", "--summary", "s"]);
+    s.json(&[
+        "task",
+        "add",
+        "子三",
+        "--summary",
+        "s",
+        "--under",
+        "j4",
+        "--to",
+        &r2,
+    ]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j5", "done"]);
+    assert_eq!(s.json(&["task", "get", "j4"])["state"], "done");
+}
+
+#[test]
+fn a_task_becomes_ready_when_its_prerequisite_is_done() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json(&["task", "add", "二", "--summary", "s2", "--after", "j1"]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
+    assert_eq!(s.json(&["task", "get", "j2"])["state"], "ready");
+}
+
+#[test]
+fn an_instance_that_is_gone_loses_its_task() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "gone-on-file");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    std::fs::write(s.fake_dir().join("gone-t2"), "").unwrap();
+    wait_until("任务丢失", || {
+        s.json(&["task", "get", "j1"])["state"] == "lost"
+    });
+    assert_eq!(s.json(&["agent", "ls", "--json"])[1]["state"], "gone");
+    assert_eq!(
+        s.err(&["task", "dispatch", "j1", "--to", &r2]).1["kind"],
+        "gone",
+        "可以重派，但不能派给已经不在的"
+    );
+    let fresh = s.json(&["agent", "create", "echo", "--cwd", "/repo"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        s.json(&["task", "dispatch", "j1", "--to", &fresh])["attempt"],
+        2,
+        "重派是新的一次尝试"
+    );
+}

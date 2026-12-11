@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::model::TaskState;
+
 /// 调用方的身份环境变量。schema 里跳过（`#[schemars(skip)]`），CLI 里也跳过
 /// （`#[command(skip)]`），只有 serde 线上认识它。
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema, clap::Args)]
@@ -216,6 +218,88 @@ pub struct TaskGetParams {
     /// 连状态流转记录一起给。
     #[arg(long)]
     pub events: bool,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.next` 的参数：领的是调用方自己的活，没有别的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskNextParams {
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// 申报的目标状态：还在干、卡住了、做完了、做不成。
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportState {
+    /// 领了在干，或者卡过之后接着干。
+    #[default]
+    Running,
+    /// 卡住了，`--note` 的问题落成一条附注，主控好搭手。
+    Blocked,
+    /// 做完了，结果随 `--result` 或 `--result-file` 给。
+    Done,
+    /// 做不成，原因随结果一起给。
+    Failed,
+}
+
+impl From<ReportState> for TaskState {
+    fn from(state: ReportState) -> TaskState {
+        match state {
+            ReportState::Running => TaskState::Running,
+            ReportState::Blocked => TaskState::Blocked,
+            ReportState::Done => TaskState::Done,
+            ReportState::Failed => TaskState::Failed,
+        }
+    }
+}
+
+/// `task.report` 的参数：`task` 是 `j1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskReportParams {
+    /// 要申报的任务，`j1` 这样的地址。
+    pub task: String,
+    /// 申报成什么状态。
+    pub state: ReportState,
+    /// 阻塞时的问题，写成任务的附注。
+    #[arg(long)]
+    pub note: Option<String>,
+    /// 结束时的结果文字。命令行从 `--result-file` 读进来送上；
+    /// 直接调方法的把文字放这里。
+    #[arg(long)]
+    pub result: Option<String>,
+    /// 结果从哪个文件读，`-` 是标准输入。命令行把它读好了放进
+    /// `result` 送上，线上和 schema 里都不带。
+    #[arg(long = "result-file")]
+    #[schemars(skip)]
+    pub result_file: Option<String>,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.note` 的参数：`id` 是 `j1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskNoteParams {
+    /// 要写附注的任务，`j1` 这样的地址。
+    pub id: String,
+    /// 附注的正文。
+    pub text: String,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.notes` 的参数：`id` 是 `j1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskNotesParams {
+    /// 要看附注的任务，`j1` 这样的地址。
+    pub id: String,
     #[serde(flatten)]
     #[command(flatten)]
     pub caller: CallerEnv,

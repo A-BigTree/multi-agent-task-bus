@@ -14,7 +14,7 @@ use crate::plugin::Host;
 use crate::plugin_proto::PROTOCOL;
 use crate::rpc::{self, RpcError};
 use crate::runtime::Core;
-use crate::view::{AgentView, KindView, TaskDetailView, TaskView};
+use crate::view::{AgentView, KindView, NoteView, TaskDetailView, TaskView};
 
 pub mod types;
 
@@ -22,6 +22,7 @@ use types::{
     AgentClaimParams, AgentCreateParams, AgentKindsParams, AgentListParams, AgentStopParams,
     DiscoverParams, HelloParams, HelloResult, PluginStatus, StatusParams, StatusResult, StopParams,
     TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams, TaskListParams,
+    TaskNextParams, TaskNoteParams, TaskNotesParams, TaskReportParams,
 };
 
 /// 调用方上下文：一条方法调用能碰到的东西。
@@ -208,6 +209,51 @@ async fn task_get(call: &Call<'_>, p: TaskGetParams) -> Result<TaskDetailView, R
         .map_err(Error::rpc)
 }
 
+/// `task.next`：认人，领取派给调用方的下一条任务。
+async fn task_next(call: &Call<'_>, p: TaskNextParams) -> Result<Option<TaskDetailView>, RpcError> {
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.task_next(by).await.map_err(Error::rpc)
+}
+
+/// `task.report`：认人，申报一条任务的进度。地址先验。
+async fn task_report(call: &Call<'_>, p: TaskReportParams) -> Result<TaskDetailView, RpcError> {
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.task_report(by, &p).await.map_err(Error::rpc)
+}
+
+/// `task.note`：认人，在一条任务上写附注。地址先验。
+async fn task_note(call: &Call<'_>, p: TaskNoteParams) -> Result<TaskDetailView, RpcError> {
+    let id = parse_task_addr(&p.id).map_err(Error::rpc)?;
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core
+        .task_note(by, id, &p.text)
+        .await
+        .map_err(Error::rpc)
+}
+
+/// `task.notes`：认人，看一条任务的附注。地址先验。
+async fn task_notes(call: &Call<'_>, p: TaskNotesParams) -> Result<Vec<NoteView>, RpcError> {
+    let id = parse_task_addr(&p.id).map_err(Error::rpc)?;
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.task_notes(by, id).await.map_err(Error::rpc)
+}
+
 /// 总线的 OpenRPC 文档。
 pub fn openrpc() -> Value {
     let (methods, defs) = discover();
@@ -229,6 +275,10 @@ methods! { &Call<'_>;
     "task.cancel" => task_cancel, TaskCancelParams => TaskView, "取消一条还没被领取的任务，没结束的后代一起取消。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable", "held", "has_running_children"];
     "task.list" => task_list, TaskListParams => Vec<TaskView>, "自己范围里的任务，默认只列没结束的。", errors ["invalid_params", "not_found", "unavailable"];
     "task.get" => task_get, TaskGetParams => TaskDetailView, "一条任务的详情：状态、前置、附注，可选全文和流转记录。", errors ["invalid_params", "not_found", "unavailable"];
+    "task.next" => task_next, TaskNextParams => Option<TaskDetailView>, "领取派给自己的下一条任务：转进行中，回详情、全文和附注；没有就回空。", errors ["unavailable", "usage"];
+    "task.report" => task_report, TaskReportParams => TaskDetailView, "申报进度：running、blocked（问题落成附注）、done、failed（带结果）。", errors ["invalid_params", "not_found", "unavailable", "not_open", "children_pending"];
+    "task.note" => task_note, TaskNoteParams => TaskDetailView, "在任务上写一条附注：经手人、持有者、上级、操作者都行。", errors ["invalid_params", "not_found", "unavailable"];
+    "task.notes" => task_notes, TaskNotesParams => Vec<NoteView>, "一条任务的附注，按先后排。", errors ["invalid_params", "not_found", "unavailable"];
 }
 
 #[cfg(test)]
@@ -253,7 +303,11 @@ mod tests {
                 "task.dispatch",
                 "task.cancel",
                 "task.list",
-                "task.get"
+                "task.get",
+                "task.next",
+                "task.report",
+                "task.note",
+                "task.notes"
             ]
         );
     }
@@ -283,6 +337,10 @@ mod tests {
             "task.cancel",
             "task.list",
             "task.get",
+            "task.next",
+            "task.report",
+            "task.note",
+            "task.notes",
         ] {
             assert!(names.contains(&name), "{name} 不在文档里");
         }

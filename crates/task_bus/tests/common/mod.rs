@@ -64,36 +64,25 @@ impl Session {
         std::fs::write(self.root().join("home/config/config.toml"), text).expect("写配置");
     }
 
-    /// 跑一把 `bus`，stdin 是空的。
+    /// 跑一把 `bus`，喂它 stdin。
     pub fn bus(&self, args: &[&str]) -> Output {
         self.bus_in(args, b"")
     }
 
     /// 跑一把 `bus`，喂它 stdin。
     pub fn bus_in(&self, args: &[&str], stdin: &[u8]) -> Output {
-        let mut command = Command::new(BUS_EXE);
-        command.args(args).env_clear().envs(&self.env);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if stdin.is_empty() {
-            command.stdin(Stdio::null());
-        } else {
-            command.stdin(Stdio::piped());
-        }
-        let mut child = command.spawn().expect("跑不起来 bus");
-        if !stdin.is_empty() {
-            child
-                .stdin
-                .take()
-                .expect("stdin 没接上")
-                .write_all(stdin)
-                .expect("stdin 写不进");
-        }
-        let output = child.wait_with_output().expect("等不到 bus 退出");
-        Output {
-            status: output.status,
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        run_bus(&self.env, args, stdin)
+    }
+
+    /// 以指定的终端身份跑一把 `bus`：不动 `Session` 自己的环境，
+    /// 其他线程可以同时用 `Session`。
+    pub fn bus_as(&self, terminal: Option<&str>, args: &[&str]) -> Output {
+        let mut env = self.env.clone();
+        match terminal {
+            Some(id) => env.insert("HC_TERMINAL_ID".into(), id.into()),
+            None => env.remove("HC_TERMINAL_ID"),
+        };
+        run_bus(&env, args, b"")
     }
 
     /// 跑 `bus`，断言成功，解析标准输出。参数里没带 `--json` 就补一个，
@@ -111,13 +100,24 @@ impl Session {
             args.join(" "),
             output.stderr
         );
-        serde_json::from_str(output.stdout.trim()).unwrap_or_else(|error| {
-            panic!(
-                "`bus {}` 的 stdout 不是 JSON（{error}）：{:?}",
-                args.join(" "),
-                output.stdout
-            )
-        })
+        parse_json(&args, &output.stdout)
+    }
+
+    /// 以指定的终端身份跑 `bus`，断言成功，解析标准输出。
+    pub fn json_as(&self, terminal: Option<&str>, args: &[&str]) -> Value {
+        let args: Vec<&str> = if args.contains(&"--json") {
+            args.to_vec()
+        } else {
+            [args, &["--json"]].concat()
+        };
+        let output = self.bus_as(terminal, &args);
+        assert!(
+            output.status.success(),
+            "`bus {}` 应该成功，却失败了：{}",
+            args.join(" "),
+            output.stderr
+        );
+        parse_json(&args, &output.stdout)
     }
 
     /// 跑 `bus`，断言失败，返回退出码和 stderr 里的 `error` 对象。
@@ -129,18 +129,29 @@ impl Session {
             args.join(" "),
             output.stdout
         );
-        let value: Value = serde_json::from_str(output.stderr.trim()).unwrap_or_else(|error| {
-            panic!(
-                "`bus {}` 的 stderr 不是 JSON（{error}）：{:?}",
-                args.join(" "),
-                output.stderr
-            )
-        });
-        (output.status.code().unwrap_or(-1), value["error"].clone())
+        (
+            output.status.code().unwrap_or(-1),
+            parse_error(args, &output.stderr),
+        )
+    }
+
+    /// 以指定的终端身份跑 `bus`，断言失败，返回退出码和 stderr 里的 `error` 对象。
+    pub fn err_as(&self, terminal: Option<&str>, args: &[&str]) -> (i32, Value) {
+        let output = self.bus_as(terminal, args);
+        assert!(
+            !output.status.success(),
+            "`bus {}` 应该失败，却成功了：{}",
+            args.join(" "),
+            output.stdout
+        );
+        (
+            output.status.code().unwrap_or(-1),
+            parse_error(args, &output.stderr),
+        )
     }
 
     // 下面几个方法是夹具契约的一部分，后面任务的用例还会用到
-    // （`set_env`、`wait_until` 眼下还没人用），先压住 dead_code。
+    // （`set_env` 眼下还没人用），先压住 dead_code。
 
     /// 设或清 `HC_TERMINAL_ID`。
     pub fn as_terminal(&mut self, id: Option<&str>) {
@@ -175,6 +186,57 @@ impl Session {
     pub fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.fake_dir().join(name)).unwrap_or_default()
     }
+}
+
+/// 在给定的环境里跑一把 `bus`：干净的环境、管道化的输出；stdin 非空就接
+/// 管道喂进去。
+fn run_bus(env: &BTreeMap<String, String>, args: &[&str], stdin: &[u8]) -> Output {
+    let mut command = Command::new(BUS_EXE);
+    command.args(args).env_clear().envs(env);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_empty() {
+        command.stdin(Stdio::null());
+    } else {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().expect("跑不起来 bus");
+    if !stdin.is_empty() {
+        child
+            .stdin
+            .take()
+            .expect("stdin 没接上")
+            .write_all(stdin)
+            .expect("stdin 写不进");
+    }
+    let output = child.wait_with_output().expect("等不到 bus 退出");
+    Output {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// 断言成功之后的 stdout 解成 JSON。
+fn parse_json(args: &[&str], stdout: &str) -> Value {
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+        panic!(
+            "`bus {}` 的 stdout 不是 JSON（{error}）：{:?}",
+            args.join(" "),
+            stdout
+        )
+    })
+}
+
+/// 断言失败之后的 stderr 解出 `error` 对象。
+fn parse_error(args: &[&str], stderr: &str) -> Value {
+    let value: Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|error| {
+        panic!(
+            "`bus {}` 的 stderr 不是 JSON（{error}）：{:?}",
+            args.join(" "),
+            stderr
+        )
+    });
+    value["error"].clone()
 }
 
 /// 假插件 `delivered.jsonl` 里记下的每一次送达，按行解析。
@@ -269,7 +331,6 @@ fn current_exe_dir() -> PathBuf {
 }
 
 /// 最多等 10 秒，条件一直不成立就带上 `what` 失败。
-#[allow(dead_code)]
 pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     for _ in 0..100 {
         if ok() {

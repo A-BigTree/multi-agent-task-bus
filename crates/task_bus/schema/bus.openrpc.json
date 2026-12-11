@@ -303,6 +303,31 @@
         ],
         "type": "object"
       },
+      "ReportState": {
+        "description": "申报的目标状态：还在干、卡住了、做完了、做不成。",
+        "oneOf": [
+          {
+            "const": "running",
+            "description": "领了在干，或者卡过之后接着干。",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "卡住了，`--note` 的问题落成一条附注，主控好搭手。",
+            "type": "string"
+          },
+          {
+            "const": "done",
+            "description": "做完了，结果随 `--result` 或 `--result-file` 给。",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "做不成，原因随结果一起给。",
+            "type": "string"
+          }
+        ]
+      },
       "StatusParams": {
         "description": "`server.status` 的参数。",
         "type": "object"
@@ -585,6 +610,73 @@
         },
         "required": [
           "all"
+        ],
+        "type": "object"
+      },
+      "TaskNextParams": {
+        "description": "`task.next` 的参数：领的是调用方自己的活，没有别的参数。",
+        "type": "object"
+      },
+      "TaskNoteParams": {
+        "description": "`task.note` 的参数：`id` 是 `j1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要写附注的任务，`j1` 这样的地址。",
+            "type": "string"
+          },
+          "text": {
+            "description": "附注的正文。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "TaskNotesParams": {
+        "description": "`task.notes` 的参数：`id` 是 `j1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要看附注的任务，`j1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "TaskReportParams": {
+        "description": "`task.report` 的参数：`task` 是 `j1` 这样的地址。",
+        "properties": {
+          "note": {
+            "description": "阻塞时的问题，写成任务的附注。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "结束时的结果文字。命令行从 `--result-file` 读进来送上；\n直接调方法的把文字放这里。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReportState",
+            "description": "申报成什么状态。"
+          },
+          "task": {
+            "description": "要申报的任务，`j1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "state"
         ],
         "type": "object"
       },
@@ -1267,6 +1359,204 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/TaskDetailView"
+        }
+      }
+    },
+    {
+      "description": "领取派给自己的下一条任务：转进行中，回详情、全文和附注；没有就回空。",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "usage"
+          },
+          "message": "usage"
+        }
+      ],
+      "name": "task.next",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskNextParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/TaskDetailView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "description": "申报进度：running、blocked（问题落成附注）、done、failed（带结果）。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_open"
+          },
+          "message": "not_open"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "children_pending"
+          },
+          "message": "children_pending"
+        }
+      ],
+      "name": "task.report",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskReportParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskDetailView"
+        }
+      }
+    },
+    {
+      "description": "在任务上写一条附注：经手人、持有者、上级、操作者都行。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.note",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskNoteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskDetailView"
+        }
+      }
+    },
+    {
+      "description": "一条任务的附注，按先后排。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.notes",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskNotesParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/NoteView"
+          },
+          "type": "array"
         }
       }
     }

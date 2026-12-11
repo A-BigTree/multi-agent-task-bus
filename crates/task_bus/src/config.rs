@@ -1,0 +1,137 @@
+//! 总线的 TOML 配置。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::model::Error;
+
+/// 等 Agent 空闲的默认秒数。
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 180;
+
+/// `[bus]` 段：总线自己的设置。
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct BusConfig {
+    /// 派工后等 Agent 空闲的秒数，缺省 180。
+    wait_timeout: Option<u64>,
+}
+
+/// `[plugin.<名字>]` 段：一个插件怎么拉起、带什么设置。
+#[derive(Debug, Clone, Deserialize)]
+pub struct PluginConfig {
+    /// 拉起命令，可带参数。
+    pub command: Vec<String>,
+    /// 其余键原样留给插件。
+    #[serde(flatten)]
+    pub rest: BTreeMap<String, toml::Value>,
+}
+
+impl PluginConfig {
+    /// 交给插件的设置：`rest` 转成 JSON；`command` 是总线自己读的，不在这里。
+    pub fn settings_json(&self) -> Value {
+        serde_json::to_value(&self.rest).expect("toml 值转 JSON 不会失败")
+    }
+}
+
+/// 总线配置：`[bus]` 一段，`[plugin.<名字>]` 每个插件一段。
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct Config {
+    /// 总线自己的设置，没有就是默认。
+    #[serde(default)]
+    pub bus: BusConfig,
+    /// 各插件的段，名字是键。
+    #[serde(default)]
+    pub plugin: BTreeMap<String, PluginConfig>,
+}
+
+impl Config {
+    /// 读配置文件；文件不存在就是默认配置（没有插件、默认超时）。
+    pub fn load(path: &Path) -> Result<Config, Error> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Config::default()),
+            Err(error) => {
+                return Err(Error::Io(format!(
+                    "配置文件 {} 读不了：{error}",
+                    path.display()
+                )));
+            }
+        };
+        Self::load_text(&text).map_err(|error| match error {
+            Error::InvalidParams(message) => {
+                Error::InvalidParams(format!("配置文件 {} 解析失败：{message}", path.display()))
+            }
+            other => other,
+        })
+    }
+
+    /// 从文本解析配置。
+    pub fn load_text(text: &str) -> Result<Config, Error> {
+        toml::from_str(text).map_err(|error| Error::InvalidParams(error.to_string()))
+    }
+
+    /// 派工后等 Agent 空闲多久，默认 180 秒。
+    pub fn wait_timeout(&self) -> Duration {
+        Duration::from_secs(self.bus.wait_timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_missing_config_file_means_no_plugins_and_the_default_timeout() {
+        let c = Config::load(Path::new("/nonexistent/config.toml")).unwrap();
+        assert!(c.plugin.is_empty());
+        assert_eq!(c.wait_timeout(), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn each_plugin_section_keeps_its_own_settings() {
+        let text = r#"
+[bus]
+wait_timeout = 30
+
+[plugin.fake]
+command = ["/bin/fake", "--mode", "ok"]
+hc = "hc"
+
+[plugin.fake.params]
+start = ["--no-notify"]
+
+[plugin.fake.agent.mf-glm]
+command = ["mf"]
+"#;
+        let c = Config::load_text(text).unwrap();
+        assert_eq!(c.wait_timeout(), Duration::from_secs(30));
+        let p = &c.plugin["fake"];
+        assert_eq!(p.command, ["/bin/fake", "--mode", "ok"]);
+        assert_eq!(
+            p.settings_json()["params"]["start"],
+            serde_json::json!(["--no-notify"])
+        );
+        assert_eq!(
+            p.settings_json()["agent"]["mf-glm"]["command"],
+            serde_json::json!(["mf"])
+        );
+        assert!(
+            p.settings_json().get("command").is_none(),
+            "command 是总线自己读的，不交给插件"
+        );
+    }
+
+    #[test]
+    fn a_plugin_without_a_command_is_a_config_error() {
+        let e = Config::load_text("[plugin.fake]\nhc = \"hc\"\n").unwrap_err();
+        assert!(matches!(e, Error::InvalidParams(_)));
+    }
+}

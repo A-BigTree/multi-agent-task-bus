@@ -229,11 +229,12 @@ pub struct Event {
 }
 
 /// 一类可拉起的 Agent 模板。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Kind {
     pub name: String,
     pub summary: String,
-    /// 拉起命令，可带参数。
+    /// 拉起命令，可带参数。插件登记时可以不带。
+    #[serde(default)]
     pub command: Vec<String>,
 }
 

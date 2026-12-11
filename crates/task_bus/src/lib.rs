@@ -3,6 +3,8 @@ pub mod config;
 pub mod model;
 pub mod paths;
 pub mod platform;
+pub mod plugin;
+pub mod plugin_proto;
 pub mod rpc;
 pub mod runtime;
 pub mod store;

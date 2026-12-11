@@ -1,0 +1,663 @@
+//! 插件宿主：拉起插件进程、握手、收通知，替别的模块调插件。
+//!
+//! 分两层：[`ConnHandle`] 只管一条双向字节流上的请求和回复，不知道进程，
+//! 测试用 [`tokio::io::duplex`] 接一个假插件；[`Host`] 按配置把每个插件
+//! 拉起来、握手、标状态，进程退出时告诉别人。
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::config::{Config, PluginConfig};
+use crate::model::{Error, Kind};
+use crate::plugin_proto::{
+    Detect, GoneParams, HelloOk, HelloParams, Notification, PROTOCOL, RegisterParams, Request,
+    Wire, decode_line, encode,
+};
+
+/// 握手以 10 秒为限。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 默认的调用超时，环境变量 `BUS_PLUGIN_TIMEOUT_MS` 可以在启动时改小。
+const DEFAULT_CALL_TIMEOUT_MS: u64 = 120_000;
+
+/// 插件现在的处境。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginState {
+    /// 拉起了，握手还没完。
+    Starting,
+    /// 握手过了，可以调。
+    Ready,
+    /// 跑过，现在退出了。
+    Down,
+    /// 拉不起来或者握手失败，这次启动不再重试。
+    Unavailable,
+}
+
+impl PluginState {
+    /// 给 JSON 状态输出用的英文词。
+    pub fn label(self) -> &'static str {
+        match self {
+            PluginState::Starting => "starting",
+            PluginState::Ready => "ready",
+            PluginState::Down => "down",
+            PluginState::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// 宿主从插件那边听到的事，交给常驻进程的主循环。
+#[derive(Debug, Clone)]
+pub enum Incoming {
+    /// 插件登记了它的种类表。
+    Register { plugin: String, kinds: Vec<Kind> },
+    /// 插件报告一个实例没了。
+    Gone {
+        plugin: String,
+        instance: String,
+        reason: String,
+    },
+    /// 插件进程退出了。
+    Exited { plugin: String },
+}
+
+/// 插件调不上的时候统一给的错误。
+fn unavailable(plugin: &str, why: &str) -> Error {
+    Error::Unavailable(format!("插件 {plugin}：{why}"))
+}
+
+/// 调用超时，环境变量只在第一次用到时读一次，常驻进程启动后就不变了。
+fn call_timeout() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("BUS_PLUGIN_TIMEOUT_MS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_CALL_TIMEOUT_MS)
+    }))
+}
+
+/// 一个还没等到回复的调用挂在表里的位置。
+type Waiter = oneshot::Sender<Result<Value, Error>>;
+
+/// 按 `id` 挂调用的表，读写两个任务都碰它。
+#[derive(Default)]
+struct CallTable {
+    /// 下一个请求用的 `id`。
+    next_id: u64,
+    /// 连接断了就不收新调用，表里的也一起判死。
+    dead: bool,
+    waiting: HashMap<u64, Waiter>,
+}
+
+/// 连接里读任务和调用方共享的东西。
+struct ConnShared {
+    table: Mutex<CallTable>,
+    /// 插件最后一次 `register` 报上来的种类表，新表整体替换旧表。
+    kinds: Mutex<Vec<Kind>>,
+}
+
+/// 要写出去的一条请求，行里已经带着它的 `id`。
+struct Outgoing {
+    line: String,
+}
+
+/// 一条双向字节流上的请求和回复。可以复制，复制出来的把手共用同一条连接。
+#[derive(Clone)]
+pub struct ConnHandle {
+    plugin: Arc<str>,
+    calls: mpsc::UnboundedSender<Outgoing>,
+    shared: Arc<ConnShared>,
+}
+
+impl ConnHandle {
+    /// 在一条双向字节流上架起连接：读和写各一个任务，通知转给 `incoming`。
+    fn spawn<R, W>(
+        plugin: &str,
+        read: R,
+        write: W,
+        incoming: mpsc::UnboundedSender<Incoming>,
+    ) -> ConnHandle
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let plugin: Arc<str> = Arc::from(plugin);
+        let shared = Arc::new(ConnShared {
+            table: Mutex::new(CallTable::default()),
+            kinds: Mutex::new(Vec::new()),
+        });
+        let (calls, outgoing) = mpsc::unbounded_channel();
+        spawn_reader(Arc::clone(&plugin), read, Arc::clone(&shared), incoming);
+        spawn_writer(Arc::clone(&plugin), outgoing, write, Arc::clone(&shared));
+        ConnHandle {
+            plugin,
+            calls,
+            shared,
+        }
+    }
+
+    /// 插件最后一次 `register` 报上来的种类表。
+    fn kinds(&self) -> Vec<Kind> {
+        self.shared.kinds.lock().expect("种类表的锁没被毒").clone()
+    }
+
+    /// 发一条请求，等带着它自己 `id` 的回复。连接断了或者超时都算不可用。
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        let (waiter, receiver) = oneshot::channel();
+        let (id, line) = {
+            let mut table = self.shared.table.lock().expect("调用表的锁没被毒");
+            if table.dead {
+                return Err(unavailable(&self.plugin, "连接已经关了，调用发不出去"));
+            }
+            let id = table.next_id;
+            table.next_id += 1;
+            let request = Request {
+                id,
+                method: method.to_owned(),
+                params,
+            };
+            let line = encode(&request)?;
+            table.waiting.insert(id, waiter);
+            (id, line)
+        };
+        if self.calls.send(Outgoing { line }).is_err() {
+            let mut table = self.shared.table.lock().expect("调用表的锁没被毒");
+            table.waiting.remove(&id);
+            return Err(unavailable(&self.plugin, "连接已经关了，调用发不出去"));
+        }
+        match tokio::time::timeout(call_timeout(), receiver).await {
+            Ok(Ok(reply)) => reply,
+            // 挂在表上的位置随连接一起没了，回复不会再有。
+            Ok(Err(_)) => Err(unavailable(&self.plugin, "连接断了，调用没有回音")),
+            Err(_) => {
+                self.shared
+                    .table
+                    .lock()
+                    .expect("调用表的锁没被毒")
+                    .waiting
+                    .remove(&id);
+                Err(unavailable(
+                    &self.plugin,
+                    &format!("对 `{method}` 的调用超时"),
+                ))
+            }
+        }
+    }
+}
+
+/// 读任务：一行一条解出来，回复唤醒等它的人，通知转给宿主。
+fn spawn_reader<R>(
+    plugin: Arc<str>,
+    read: R,
+    shared: Arc<ConnShared>,
+    incoming: mpsc::UnboundedSender<Incoming>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            handle_line(&plugin, &line, &shared, &incoming);
+        }
+        // 流关了：没等到回复的调用一起判死，别让它们白等。
+        let mut table = shared.table.lock().expect("调用表的锁没被毒");
+        table.dead = true;
+        for (_, waiter) in table.waiting.drain() {
+            let _ = waiter.send(Err(unavailable(&plugin, "连接断了，调用没有回音")));
+        }
+    });
+}
+
+/// 写任务：把要发的请求一行一行写出去；写不了了也把表里的调用判死。
+fn spawn_writer<W>(
+    plugin: Arc<str>,
+    mut calls: mpsc::UnboundedReceiver<Outgoing>,
+    mut write: W,
+    shared: Arc<ConnShared>,
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(outgoing) = calls.recv().await {
+            let mut line = outgoing.line;
+            line.push('\n');
+            if write.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        let mut table = shared.table.lock().expect("调用表的锁没被毒");
+        table.dead = true;
+        for (_, waiter) in table.waiting.drain() {
+            let _ = waiter.send(Err(unavailable(&plugin, "连接断了，调用没有回音")));
+        }
+    });
+}
+
+/// 一行文本分派到该去的地方。读不懂的只记一条日志，连接不断。
+fn handle_line(
+    plugin: &str,
+    line: &str,
+    shared: &ConnShared,
+    incoming: &mpsc::UnboundedSender<Incoming>,
+) {
+    match decode_line(line) {
+        Ok(Wire::Reply(reply)) => {
+            let waiter = shared
+                .table
+                .lock()
+                .expect("调用表的锁没被毒")
+                .waiting
+                .remove(&reply.id);
+            match waiter {
+                Some(waiter) => {
+                    let result = match (reply.ok, reply.error) {
+                        (Some(ok), _) => Ok(ok),
+                        (None, Some(error)) => Err(Error::Plugin {
+                            kind: error.kind,
+                            message: error.message,
+                            hint: error.hint,
+                        }),
+                        // decode_line 不放这种行进来；真来了就当连接坏了。
+                        (None, None) => Err(unavailable(plugin, "回复既没有 ok 也没有 error")),
+                    };
+                    let _ = waiter.send(result);
+                }
+                // 晚到的回复、重复的回复、没人等的 id 都走这里。
+                None => {
+                    tracing::warn!(plugin = %plugin, id = reply.id, "回复没有对应的调用，丢掉")
+                }
+            }
+        }
+        Ok(Wire::Notification(notification)) => {
+            handle_notification(plugin, notification, shared, incoming)
+        }
+        Ok(Wire::Request(request)) => tracing::warn!(
+            plugin = %plugin,
+            method = %request.method,
+            id = request.id,
+            "插件发来请求，总线没有反方向的服务，丢掉"
+        ),
+        Err(error) => {
+            tracing::warn!(plugin = %plugin, error = %error, line = %line, "插件发来一行读不懂的消息，丢掉")
+        }
+    }
+}
+
+/// 通知换成宿主的事件。参数不对的只记一条日志。
+fn handle_notification(
+    plugin: &str,
+    notification: Notification,
+    shared: &ConnShared,
+    incoming: &mpsc::UnboundedSender<Incoming>,
+) {
+    match notification.method.as_str() {
+        "register" => match serde_json::from_value::<RegisterParams>(notification.params) {
+            Ok(params) => {
+                *shared.kinds.lock().expect("种类表的锁没被毒") = params.kinds.clone();
+                let _ = incoming.send(Incoming::Register {
+                    plugin: plugin.to_owned(),
+                    kinds: params.kinds,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(plugin = %plugin, error = %error, "register 的参数不对，丢掉")
+            }
+        },
+        "gone" => match serde_json::from_value::<GoneParams>(notification.params) {
+            Ok(params) => {
+                let _ = incoming.send(Incoming::Gone {
+                    plugin: plugin.to_owned(),
+                    instance: params.instance,
+                    reason: params.reason,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(plugin = %plugin, error = %error, "gone 的参数不对，丢掉")
+            }
+        },
+        other => tracing::warn!(plugin = %plugin, method = other, "不认识的通知，丢掉"),
+    }
+}
+
+/// 宿主手里一个插件的条目。
+#[derive(Clone)]
+struct PluginEntry {
+    state: PluginState,
+    /// 握手里插件声明的认领规则，只有握手过了才有。
+    detect: Option<Detect>,
+    /// 和插件的连接；拉不起来或者握手失败就没有。
+    conn: Option<ConnHandle>,
+}
+
+/// 所有插件的宿主。状态从进程退出到握手完成都在变，用锁包着，
+/// 所以 [`Host`] 自己可以随便复制。
+#[derive(Clone)]
+pub struct Host {
+    inner: Arc<HostInner>,
+}
+
+struct HostInner {
+    plugins: Mutex<BTreeMap<String, PluginEntry>>,
+}
+
+impl Host {
+    /// 按配置把每个插件拉起来。要在 tokio 运行时里调。
+    ///
+    /// 这条不等于握手完成：回来的时候每个插件都是 `starting`，
+    /// ready 还是 unavailable 要等各自的握手结束（10 秒为限）。
+    /// 插件的日志写进 `log_dir` 下的 `plugin-<名字>.log`。
+    pub fn start(
+        config: &Config,
+        root: &Path,
+        log_dir: &Path,
+    ) -> (Host, mpsc::UnboundedReceiver<Incoming>) {
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        let plugins = config
+            .plugin
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    PluginEntry {
+                        state: PluginState::Starting,
+                        detect: None,
+                        conn: None,
+                    },
+                )
+            })
+            .collect();
+        let host = Host {
+            inner: Arc::new(HostInner {
+                plugins: Mutex::new(plugins),
+            }),
+        };
+        for (name, plugin_config) in &config.plugin {
+            let launch = Launch {
+                name: name.clone(),
+                config: plugin_config.clone(),
+                root: root.to_path_buf(),
+                log_dir: log_dir.to_path_buf(),
+                inner: Arc::clone(&host.inner),
+                incoming: incoming.clone(),
+            };
+            tokio::spawn(launch.run());
+        }
+        (host, receiver)
+    }
+
+    /// 各个就绪插件的认领规则：插件名和它声明的环境变量。
+    pub fn identity_vars(&self) -> Vec<(String, Detect)> {
+        self.inner
+            .plugins
+            .lock()
+            .expect("插件表的锁没被毒")
+            .iter()
+            .filter(|(_, entry)| entry.state == PluginState::Ready)
+            .filter_map(|(name, entry)| entry.detect.clone().map(|detect| (name.clone(), detect)))
+            .collect()
+    }
+
+    /// 插件现在的处境；不认识的插件算不可用。
+    pub fn state(&self, plugin: &str) -> PluginState {
+        self.inner
+            .plugins
+            .lock()
+            .expect("插件表的锁没被毒")
+            .get(plugin)
+            .map_or(PluginState::Unavailable, |entry| entry.state)
+    }
+
+    /// 插件最后一次登记的种类表。
+    pub fn kinds(&self, plugin: &str) -> Vec<Kind> {
+        self.inner
+            .plugins
+            .lock()
+            .expect("插件表的锁没被毒")
+            .get(plugin)
+            .and_then(|entry| entry.conn.as_ref())
+            .map_or_else(Vec::new, ConnHandle::kinds)
+    }
+
+    /// 替调用方给插件发一条请求。插件不在、没就绪或者调用失败都算错误。
+    pub async fn call(&self, plugin: &str, method: &str, params: Value) -> Result<Value, Error> {
+        let conn = self
+            .inner
+            .plugins
+            .lock()
+            .expect("插件表的锁没被毒")
+            .get(plugin)
+            .filter(|entry| entry.state == PluginState::Ready)
+            .and_then(|entry| entry.conn.clone());
+        match conn {
+            Some(conn) => conn.call(method, params).await,
+            None => Err(unavailable(
+                plugin,
+                &format!("现在不可用，调不了 `{method}`"),
+            )),
+        }
+    }
+}
+
+/// 一个插件从拉起到握手的整件事，在单独的任务里做。
+struct Launch {
+    name: String,
+    config: PluginConfig,
+    root: PathBuf,
+    log_dir: PathBuf,
+    inner: Arc<HostInner>,
+    incoming: mpsc::UnboundedSender<Incoming>,
+}
+
+impl Launch {
+    async fn run(self) {
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.handshake()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => self.give_up(&why),
+            Err(_) => self.give_up("握手超过 10 秒"),
+        }
+    }
+
+    /// 拉起进程、握手、把条目标成 ready。出的任何岔子都变成文字。
+    async fn handshake(&self) -> Result<(), String> {
+        let conn = self.launch_process()?;
+        let params = serde_json::to_value(&HelloParams {
+            protocol: PROTOCOL,
+            bus: env!("CARGO_PKG_VERSION").to_owned(),
+            plugin: self.name.clone(),
+            root: self.root.display().to_string(),
+            config: self.config.settings_json(),
+        })
+        .map_err(|error| format!("hello 编不出来：{error}"))?;
+        let reply = conn
+            .call("hello", params)
+            .await
+            .map_err(|error| error.to_string())?;
+        let hello: HelloOk = serde_json::from_value(reply)
+            .map_err(|error| format!("hello 的回答形状不对：{error}"))?;
+        if hello.protocol != PROTOCOL {
+            return Err(format!(
+                "插件只认协议 {}，总线是 {PROTOCOL}",
+                hello.protocol
+            ));
+        }
+        let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
+        if let Some(entry) = plugins.get_mut(&self.name)
+            && entry.state == PluginState::Starting
+        {
+            // 进程可能已经死了（条目不是 starting 了），那就别复活它。
+            entry.state = PluginState::Ready;
+            entry.detect = Some(hello.detect);
+            entry.conn = Some(conn);
+        }
+        Ok(())
+    }
+
+    /// 拉起进程，接好管道，挂一个退出监视。连接桥好了。
+    fn launch_process(&self) -> Result<ConnHandle, String> {
+        let Some((program, args)) = self.config.command.split_first() else {
+            return Err("配置里没有拉起命令".into());
+        };
+        let log = self.log_dir.join(format!("plugin-{}.log", self.name));
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map_err(|error| format!("插件日志 {} 打不开：{error}", log.display()))?;
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log_file))
+            .kill_on_drop(false);
+        // 自己一组，总线的信号不连坐。
+        command.process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("插件进程拉不起来：{error}"))?;
+        let stdout = child.stdout.take().expect("标准输出已经设成管道");
+        let stdin = child.stdin.take().expect("标准输入已经设成管道");
+        let conn = ConnHandle::spawn(&self.name, stdout, stdin, self.incoming.clone());
+        let inner = Arc::clone(&self.inner);
+        let incoming = self.incoming.clone();
+        let name = self.name.clone();
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            tracing::warn!(plugin = %name, status = ?status, "插件进程退出");
+            let mut plugins = inner.plugins.lock().expect("插件表的锁没被毒");
+            if let Some(entry) = plugins.get_mut(&name)
+                && matches!(entry.state, PluginState::Starting | PluginState::Ready)
+            {
+                entry.state = PluginState::Down;
+            }
+            drop(plugins);
+            let _ = incoming.send(Incoming::Exited { plugin: name });
+        });
+        Ok(conn)
+    }
+
+    /// 握手出岔子：标成 unavailable，这次启动不再重试。
+    fn give_up(&self, why: &str) {
+        tracing::warn!(plugin = %self.name, why = %why, "插件用不了，标成 unavailable");
+        let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
+        if let Some(entry) = plugins.get_mut(&self.name)
+            && entry.state == PluginState::Starting
+        {
+            entry.state = PluginState::Unavailable;
+            entry.conn = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+
+    use crate::plugin_proto::{Notification, Reply, Request, encode};
+
+    use super::*;
+
+    /// tokio 的 `DuplexStream` 没有现成的 `into_split`，测试要一手读一手写，
+    /// 这里补一个：拆出来的读半边只用读，写半边只用写。
+    trait IntoSplit: Sized {
+        fn into_split(self) -> (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>);
+    }
+
+    impl IntoSplit for DuplexStream {
+        fn into_split(self) -> (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>) {
+            tokio::io::split(self)
+        }
+    }
+
+    /// 总线这边一条假连接：接好 [`ConnHandle`]，另一头留给假插件。
+    pub(crate) fn pair() -> (ConnHandle, DuplexStream, mpsc::UnboundedReceiver<Incoming>) {
+        let (bus_side, plugin_side) = tokio::io::duplex(64 * 1024);
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        let (read, write) = bus_side.into_split();
+        let conn = ConnHandle::spawn("fake", read, write, incoming);
+        (conn, plugin_side, receiver)
+    }
+
+    async fn echo_plugin(side: DuplexStream) {
+        let (read, mut write) = side.into_split();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let req: Request = serde_json::from_str(&line).unwrap();
+            if req.method == "slow" {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let reply = Reply {
+                id: req.id,
+                ok: Some(json!({"echo": req.method})),
+                error: None,
+            };
+            write
+                .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_gets_the_reply_with_its_own_id_even_out_of_order() {
+        let (bus, side, _incoming) = pair();
+        tokio::spawn(echo_plugin(side));
+        let (slow, fast) = tokio::join!(bus.call("slow", json!({})), bus.call("fast", json!({})));
+        assert_eq!(
+            (slow.unwrap(), fast.unwrap()),
+            (json!({"echo":"slow"}), json!({"echo":"fast"}))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plugin_that_never_answers_makes_the_call_unavailable() {
+        let (bus, _side, _incoming) = pair();
+        assert!(matches!(
+            bus.call("slow", json!({})).await,
+            Err(Error::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn notifications_reach_the_host_and_a_closed_stream_fails_the_call() {
+        let (bus, side, mut incoming) = pair();
+        tokio::spawn(async move {
+            let (read, mut write) = side.into_split();
+            let n = encode(&Notification {
+                method: "gone".into(),
+                params: json!({"instance":"r2","reason":"exited"}),
+            })
+            .unwrap();
+            write.write_all(format!("{n}\n").as_bytes()).await.unwrap();
+            let _ = tokio::io::BufReader::new(read).lines().next_line().await; // 读完一条就关掉，相当于插件崩了
+        });
+        assert!(
+            matches!(incoming.recv().await, Some(Incoming::Gone { instance, reason, .. }) if instance == "r2" && reason == "exited")
+        );
+        assert!(matches!(
+            bus.call("hello", json!({})).await,
+            Err(Error::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_reply_or_a_broken_line_does_not_panic() {
+        assert!(decode_line("not json").is_err());
+        assert!(
+            decode_line(r#"{"id":42,"ok":{}}"#).is_ok(),
+            "不认识的 id 只是找不到等待的人"
+        );
+    }
+}

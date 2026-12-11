@@ -10,7 +10,7 @@ use std::io::Read as _;
 use crate::api;
 use crate::api::types::{
     AgentCreateParams, TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams,
-    TaskListParams, TaskNextParams, TaskReportParams,
+    TaskListParams, TaskNextParams, TaskReportParams, TaskWaitParams,
 };
 use crate::client;
 use crate::paths::Paths;
@@ -39,6 +39,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task report", "task.report"),
     ("task note", "task.note"),
     ("task notes", "task.notes"),
+    ("wait", "task.wait"),
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("schema", "rpc.discover"),
@@ -84,6 +85,11 @@ enum Cmd {
     },
     /// 打印总线的 OpenRPC 文档。
     Schema,
+    /// 等范围内的任务有需要处理的事，或者到点签到。
+    Wait {
+        #[command(flatten)]
+        params: TaskWaitParams,
+    },
     /// 起常驻进程。给 `bus` 自己用，一般不直接调。
     #[command(hide = true)]
     Serve,
@@ -195,6 +201,7 @@ pub fn main() -> i32 {
         },
         Cmd::Agent { action } => run_agent(action, cli.json),
         Cmd::Task { action } => run_task(action, cli.json),
+        Cmd::Wait { params } => run_wait(params, cli.json),
         Cmd::Schema => {
             let doc = api::openrpc();
             let human = serde_json::to_string_pretty(&doc).expect("文档编不出来");
@@ -399,6 +406,59 @@ fn read_text(file: &str) -> Result<String, RpcError> {
     }
     std::fs::read_to_string(file)
         .map_err(|error| RpcError::new("invalid_params", format!("读不了 {file}：{error}"), ""))
+}
+
+/// `wait`：等到范围内有要处理的事，或者到点签到。
+fn run_wait(params: TaskWaitParams, json_output: bool) -> i32 {
+    let Some(paths) = paths_or_report() else {
+        return 1;
+    };
+    let params = json!({
+        "tasks": params.tasks,
+        "under": params.under,
+        "timeout": params.timeout,
+    });
+    match client::call(&paths, "task.wait", params) {
+        Ok(result) => {
+            let human = wait_line(&result);
+            output::print(
+                &Out {
+                    json: result,
+                    human,
+                },
+                json_output,
+            );
+            0
+        }
+        Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `wait` 的人看输出：每个任务一行「编号 标题 状态 [原因]」，原因只给
+/// 需要处理的；范围里没有任务就说一句。
+fn wait_line(result: &Value) -> String {
+    let tasks = result["tasks"].as_array().cloned().unwrap_or_default();
+    if tasks.is_empty() {
+        return "没有要等的任务".to_owned();
+    }
+    let actions = &result["actions"];
+    tasks
+        .iter()
+        .map(|t| {
+            let mut line = format!(
+                "{} {} {}",
+                t["id"].as_str().unwrap_or("?"),
+                t["title"].as_str().unwrap_or(""),
+                task_state_label(t["state"].as_str().unwrap_or("")),
+            );
+            if let Some(what) = actions[t["id"].as_str().unwrap_or("")].as_str() {
+                line.push(' ');
+                line.push_str(what);
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `task` 命令成功结果的一行文字。

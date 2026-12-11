@@ -304,3 +304,20 @@ pub struct TaskNotesParams {
     #[command(flatten)]
     pub caller: CallerEnv,
 }
+
+/// `task.wait` 的参数：等范围内的任务出现需要调用方处理的事。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskWaitParams {
+    /// 只等点名的这几条，`j1` 这样的地址；给了就不管 `--under`。
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    /// 只等这个任务的子树（不含它自己），`j1` 这样的地址。
+    #[arg(long)]
+    pub under: Option<String>,
+    /// 最多等多少秒；不给就读配置（缺省 180）。
+    #[arg(long)]
+    pub timeout: Option<f64>,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}

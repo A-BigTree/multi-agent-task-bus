@@ -6,12 +6,12 @@ pub mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::api::types::{AgentCreateParams, TaskAddParams, TaskReportParams};
 use crate::config::Config;
 use crate::model::{
-    Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, TaskState, agent_addr, now_ms,
+    Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, Task, TaskState, agent_addr, now_ms,
     parse_agent_addr, parse_task_addr, task_addr,
 };
 use crate::notice;
@@ -23,6 +23,7 @@ use crate::plugin_proto::{
 use crate::runtime::rules::Target;
 use crate::store::{AgentDraft, Change, Snapshot, Store, TaskDraft};
 use crate::view::{AgentView, KindView, NoteView, TaskDetailView, TaskView};
+use crate::wait::{self, WaitResult, Watch};
 
 /// 常驻进程的核心：账本、配置、插件宿主都在手上。
 ///
@@ -682,6 +683,153 @@ impl Core {
             .ok_or_else(|| Error::NotFound(task_addr(id)))?;
         let notes = self.store.notes(id).await?;
         Ok(crate::view::notes(&notes))
+    }
+
+    /// 等待（设计第 9 节）：算出范围，有需要处理的立刻回 `news`；范围里
+    /// 没有还开着的任务了就回 `settled`；否则挂在 [`Core::wake`] 上等，
+    /// 每次醒来重算一遍，到点回 `timeout`——是签到，不是失败。回 `news`
+    /// 之前，结束了而调用方是它上级的任务先 [`flow::collect`] 取走结果。
+    pub async fn wait(
+        &self,
+        by: Caller,
+        watch: Watch,
+        timeout: Duration,
+    ) -> Result<WaitResult, Error> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // 登记唤醒在先、查账在后：登记之后账上的任何变化都会叫醒这
+            // 一次等待，两头不会错过。
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(result) = self.look(&by, &watch).await? {
+                return Ok(result);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.sign_in(&by, &watch).await;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    /// 看一眼：有需要调用方处理的，先取走能取走的结果再回 `news`；范围
+    /// 里没有还开着的任务了，回 `settled`；都开着又暂时没事，回 `None`
+    /// 接着等下去。
+    async fn look(&self, by: &Caller, watch: &Watch) -> Result<Option<WaitResult>, Error> {
+        let s = self.store.snapshot().await?;
+        // 点名的和子树的根都得在账上，不然整个等待就落空了。
+        match watch {
+            Watch::Ids(ids) => {
+                for id in ids {
+                    if !s.tasks.contains_key(id) {
+                        return Err(Error::NotFound(task_addr(*id)));
+                    }
+                }
+            }
+            Watch::Under(root) => {
+                if !s.tasks.contains_key(root) {
+                    return Err(Error::NotFound(task_addr(*root)));
+                }
+            }
+            Watch::MyLayer => {}
+        }
+        let ids = wait::watch_ids(&s, by.clone(), watch);
+        let mut tasks = Vec::new();
+        let mut actions = BTreeMap::new();
+        let mut ended = Vec::new();
+        let mut open = false;
+        for id in ids {
+            let Some(t) = s.tasks.get(&id) else { continue };
+            open |= !t.state.is_end();
+            let extra = self.block_extra(&s, t).await?;
+            if let Some(what) = wait::action_of(&s, t, &extra, now_ms()) {
+                actions.insert(task_addr(id), what.to_owned());
+            }
+            if t.state.is_end() {
+                ended.push(id);
+            }
+            tasks.push(crate::view::task(t));
+        }
+        if actions.is_empty() {
+            if !open {
+                return Ok(Some(WaitResult {
+                    reason: "settled".to_owned(),
+                    tasks,
+                    actions: BTreeMap::new(),
+                }));
+            }
+            return Ok(None);
+        }
+        // 有事要报：结束了而调用方是它上级的，先把结果取走。判定和落账
+        // 拿住写锁、对着新快照做（[`flow::collect`] 自己挡住不是上级和
+        // 取过的），免得把刚重派的任务盖回旧样子。
+        let mut collected = false;
+        if !ended.is_empty() {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let changes: Vec<Change> = ended
+                .iter()
+                .filter_map(|id| flow::collect(&s, *id, by.clone(), now_ms()))
+                .collect();
+            if !changes.is_empty() {
+                self.store.apply(&changes).await?;
+                collected = true;
+            }
+        }
+        if collected {
+            self.wake.notify_waiters();
+        }
+        Ok(Some(WaitResult {
+            reason: "news".to_owned(),
+            tasks,
+            actions,
+        }))
+    }
+
+    /// 到点的签到：把范围里的任务原样报一遍，`actions` 是空的。
+    async fn sign_in(&self, by: &Caller, watch: &Watch) -> Result<WaitResult, Error> {
+        let s = self.store.snapshot().await?;
+        let ids = wait::watch_ids(&s, by.clone(), watch);
+        let tasks = ids
+            .iter()
+            .filter_map(|id| s.tasks.get(id))
+            .map(crate::view::task)
+            .collect();
+        Ok(WaitResult {
+            reason: "timeout".to_owned(),
+            tasks,
+            actions: BTreeMap::new(),
+        })
+    }
+
+    /// 一条任务的 [`wait::Extra`]：最近一次进入阻塞的时刻，和那之后上级
+    /// 写过附注没有。没阻塞的任务两样都没有。
+    async fn block_extra(&self, s: &Snapshot, t: &Task) -> Result<wait::Extra, Error> {
+        if t.state != TaskState::Blocked {
+            return Ok(wait::Extra {
+                blocked_since: None,
+                answered: false,
+            });
+        }
+        let since = self.store.last_blocked_ms(t.id).await?;
+        let answered = match since {
+            Some(since) => {
+                let superior = rules::superior_of(s, t.id);
+                self.store
+                    .notes(t.id)
+                    .await?
+                    .iter()
+                    .any(|n| n.author_id == superior.0 && n.create_time > since)
+            }
+            None => false,
+        };
+        Ok(wait::Extra {
+            blocked_since: since,
+            answered,
+        })
     }
 
     /// 插件报告一个实例没了（宿主的 [`Incoming::Gone`] 触发）：账上记成

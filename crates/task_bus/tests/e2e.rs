@@ -855,3 +855,153 @@ fn rehanding_a_parent_hands_over_its_whole_subtree() {
         "not_found"
     );
 }
+
+fn wait_in<'a>(
+    scope: &'a std::thread::Scope<'a, '_>,
+    s: &'a Session,
+    who: Option<&'a str>,
+    args: &'a [&'a str],
+) -> std::thread::ScopedJoinHandle<'a, Output> {
+    scope.spawn(move || s.bus_as(who, args))
+}
+
+#[test]
+fn wait_settles_at_once_when_nothing_is_open() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    assert_eq!(s.json(&["wait"])["reason"], "settled");
+}
+
+#[test]
+fn wait_returns_when_a_task_ends_and_does_not_repeat_a_taken_result() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    let out = std::thread::scope(|scope| {
+        let waiting = wait_in(scope, &s, Some("t1"), &["wait", "--json"]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        s.json_as(Some("t2"), &["task", "next"]);
+        s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
+        waiting.join().unwrap()
+    });
+    let r: Value = serde_json::from_slice(out.stdout.as_bytes()).unwrap();
+    assert_eq!(r["reason"], "news");
+    assert_eq!(
+        (
+            r["tasks"][0]["id"].as_str().unwrap(),
+            r["actions"]["j1"].as_str().unwrap()
+        ),
+        ("j1", "ended")
+    );
+    assert_eq!(s.json(&["wait"])["reason"], "settled", "取走之后就不再提醒");
+    assert_eq!(s.json(&["task", "get", "j1"])["collected"], true);
+}
+
+#[test]
+fn a_task_that_finished_between_waits_is_still_reported() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
+    assert_eq!(
+        s.json(&["wait"])["actions"]["j1"],
+        "ended",
+        "主控没在等的时候做完的，也不能漏"
+    );
+    assert_eq!(s.json(&["wait"])["reason"], "settled");
+}
+
+#[test]
+fn wait_reports_a_task_that_became_ready() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    assert_eq!(s.json(&["wait"])["reason"], "settled");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    let r = s.json(&["wait"]);
+    assert_eq!(
+        (
+            r["reason"].as_str().unwrap(),
+            r["actions"]["j1"].as_str().unwrap()
+        ),
+        ("news", "ready")
+    );
+    s.json(&["task", "cancel", "j1"]);
+    assert_eq!(s.json(&["wait"])["reason"], "settled", "处理掉了就不再提醒");
+}
+
+#[test]
+fn wait_reports_an_unanswered_block_until_the_superior_answers() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(
+        Some("t2"),
+        &["task", "report", "j1", "blocked", "--note", "缺文档"],
+    );
+    assert_eq!(s.json(&["wait"])["actions"]["j1"], "blocked");
+    s.json(&["task", "note", "j1", "在这里"]);
+    assert_eq!(
+        s.json(&["wait", "--timeout", "1"])["reason"],
+        "timeout",
+        "答复之后不再算事"
+    );
+}
+
+#[test]
+fn wait_reports_a_task_stuck_behind_a_failed_prerequisite() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json(&["task", "add", "二", "--summary", "s2", "--after", "j1"]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(
+        Some("t2"),
+        &["task", "report", "j1", "failed", "--note", "做不成"],
+    );
+    let r = s.json(&["wait"]);
+    assert_eq!(r["actions"]["j2"], "stuck");
+    assert_eq!(r["actions"]["j1"], "ended");
+}
+
+#[test]
+fn wait_reports_a_notice_nobody_claimed_in_time() {
+    let mut s = Session::new();
+    s.set_env("BUS_UNCLAIMED_MS", "300");
+    let (r2, _) = master_and_worker(&mut s, "swallow");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("算作没人领", || {
+        s.json(&["wait", "--timeout", "5"])["actions"]["j1"] == "unclaimed"
+    });
+}
+
+#[test]
+fn wait_times_out_as_a_check_in_with_exit_code_0() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    let out = s.bus(&["wait", "--timeout", "1"]);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(out.stdout.as_bytes()).contains("j1")
+            && String::from_utf8_lossy(out.stdout.as_bytes()).contains("进行中")
+    );
+}
+
+#[test]
+fn wait_cut_by_a_stopping_daemon_reports_unavailable() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    let out = std::thread::scope(|scope| {
+        let waiting = wait_in(scope, &s, Some("t1"), &["wait"]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        s.json(&["server", "stop"]);
+        waiting.join().unwrap()
+    });
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(out.stderr.as_bytes()).contains("unavailable"));
+}

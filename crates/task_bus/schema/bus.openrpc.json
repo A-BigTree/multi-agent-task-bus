@@ -763,6 +763,64 @@
           "collected"
         ],
         "type": "object"
+      },
+      "TaskWaitParams": {
+        "description": "`task.wait` 的参数：等范围内的任务出现需要调用方处理的事。",
+        "properties": {
+          "tasks": {
+            "default": [],
+            "description": "只等点名的这几条，`j1` 这样的地址；给了就不管 `--under`。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout": {
+            "description": "最多等多少秒；不给就读配置（缺省 180）。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "under": {
+            "description": "只等这个任务的子树（不含它自己），`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "WaitResult": {
+        "description": "`bus wait` 的回答：为什么回、范围里的任务都在什么状态、哪些需要\n调用方处理。",
+        "properties": {
+          "actions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "需要调用方处理的：任务地址 → [`action_of`] 给的原因。",
+            "type": "object"
+          },
+          "reason": {
+            "description": "`news` 是有要处理的；`settled` 是范围里没有还开着的任务了；\n`timeout` 是等到了点，算一次签到，不是失败。",
+            "type": "string"
+          },
+          "tasks": {
+            "description": "范围里的任务，按编号升序。",
+            "items": {
+              "$ref": "#/components/schemas/TaskView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reason",
+          "tasks",
+          "actions"
+        ],
+        "type": "object"
       }
     }
   },
@@ -1557,6 +1615,51 @@
             "$ref": "#/components/schemas/NoteView"
           },
           "type": "array"
+        }
+      }
+    },
+    {
+      "description": "等范围内的任务出现需要调用方处理的事，或者到点签到。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.wait",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskWaitParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WaitResult"
         }
       }
     }

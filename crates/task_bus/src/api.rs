@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -15,6 +15,7 @@ use crate::plugin_proto::PROTOCOL;
 use crate::rpc::{self, RpcError};
 use crate::runtime::Core;
 use crate::view::{AgentView, KindView, NoteView, TaskDetailView, TaskView};
+use crate::wait::{WaitResult, Watch};
 
 pub mod types;
 
@@ -22,7 +23,7 @@ use types::{
     AgentClaimParams, AgentCreateParams, AgentKindsParams, AgentListParams, AgentStopParams,
     DiscoverParams, HelloParams, HelloResult, PluginStatus, StatusParams, StatusResult, StopParams,
     TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams, TaskListParams,
-    TaskNextParams, TaskNoteParams, TaskNotesParams, TaskReportParams,
+    TaskNextParams, TaskNoteParams, TaskNotesParams, TaskReportParams, TaskWaitParams,
 };
 
 /// 调用方上下文：一条方法调用能碰到的东西。
@@ -254,6 +255,46 @@ async fn task_notes(call: &Call<'_>, p: TaskNotesParams) -> Result<Vec<NoteView>
     call.core.task_notes(by, id).await.map_err(Error::rpc)
 }
 
+/// `task.wait`：认人，等到范围内有要处理的事，或者到点签到。
+/// 地址先验，免得认了人又用不上。
+async fn task_wait(call: &Call<'_>, p: TaskWaitParams) -> Result<WaitResult, RpcError> {
+    let tasks = p
+        .tasks
+        .iter()
+        .map(|addr| parse_task_addr(addr).map_err(Error::rpc))
+        .collect::<Result<Vec<_>, RpcError>>()?;
+    let under = p
+        .under
+        .as_deref()
+        .map(parse_task_addr)
+        .transpose()
+        .map_err(Error::rpc)?;
+    let watch = if !tasks.is_empty() {
+        Watch::Ids(tasks)
+    } else if let Some(root) = under {
+        Watch::Under(root)
+    } else {
+        Watch::MyLayer
+    };
+    let timeout = match p.timeout {
+        None => call.config.wait_timeout(),
+        Some(secs) => {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(RpcError::invalid_params(format!(
+                    "等的时间得是非负的秒数，收到 {secs}"
+                )));
+            }
+            Duration::from_secs_f64(secs)
+        }
+    };
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.wait(by, watch, timeout).await.map_err(Error::rpc)
+}
+
 /// 总线的 OpenRPC 文档。
 pub fn openrpc() -> Value {
     let (methods, defs) = discover();
@@ -279,6 +320,7 @@ methods! { &Call<'_>;
     "task.report" => task_report, TaskReportParams => TaskDetailView, "申报进度：running、blocked（问题落成附注）、done、failed（带结果）。", errors ["invalid_params", "not_found", "unavailable", "not_open", "children_pending"];
     "task.note" => task_note, TaskNoteParams => TaskDetailView, "在任务上写一条附注：经手人、持有者、上级、操作者都行。", errors ["invalid_params", "not_found", "unavailable"];
     "task.notes" => task_notes, TaskNotesParams => Vec<NoteView>, "一条任务的附注，按先后排。", errors ["invalid_params", "not_found", "unavailable"];
+    "task.wait" => task_wait, TaskWaitParams => WaitResult, "等范围内的任务出现需要调用方处理的事，或者到点签到。", errors ["invalid_params", "not_found", "unavailable"];
 }
 
 #[cfg(test)]
@@ -307,7 +349,8 @@ mod tests {
                 "task.next",
                 "task.report",
                 "task.note",
-                "task.notes"
+                "task.notes",
+                "task.wait"
             ]
         );
     }
@@ -341,6 +384,7 @@ mod tests {
             "task.report",
             "task.note",
             "task.notes",
+            "task.wait",
         ] {
             assert!(names.contains(&name), "{name} 不在文档里");
         }
@@ -355,5 +399,6 @@ mod tests {
         assert!(
             doc["components"]["schemas"]["TaskDetailView"]["properties"]["blocked_by"].is_object()
         );
+        assert!(doc["components"]["schemas"]["WaitResult"]["properties"]["actions"].is_object());
     }
 }

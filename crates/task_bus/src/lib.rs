@@ -13,3 +13,4 @@ pub mod runtime;
 pub mod server;
 pub mod store;
 pub mod view;
+pub mod wait;

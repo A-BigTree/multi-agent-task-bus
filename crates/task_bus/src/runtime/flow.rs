@@ -589,6 +589,11 @@ fn derive(current: &Snapshot, id: Id, now: i64) -> Option<(Task, String)> {
         nt.state = state;
         if state.is_end() {
             nt.ended_time = Some(now);
+        } else if t.state.is_end() {
+            // 从终态被推导复活（重派了没做成的子任务）：账面回到「开着」的样子，
+            // 收尾和取走的痕迹清掉，跟 dispatch 重派的清空对齐。
+            nt.ended_time = None;
+            nt.collected_time = None;
         }
         nt.update_time = now;
         return Some((nt, detail));
@@ -954,6 +959,65 @@ mod tests {
         s.tasks.get_mut(&2).unwrap().state = TaskState::Done;
         assert_eq!(container(&settle(&s, &[2], 3)), Some(TaskState::Done));
         assert_eq!(settle(&s, &[], 4).len(), 0);
+    }
+
+    #[test]
+    fn a_revived_container_sheds_its_ended_and_collected_marks() {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(1, agent(1, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), None));
+        s.tasks
+            .insert(0, task(0, None, Some(1), None, TaskState::Running));
+        s.tasks
+            .insert(1, task(1, Some(0), Some(1), Some(2), TaskState::Done));
+        let mut j2 = task(2, Some(0), Some(1), Some(2), TaskState::Failed);
+        j2.ended_time = Some(1);
+        j2.result = Some("砸了".into());
+        s.tasks.insert(2, j2);
+        let changes = settle(&s, &[2], 2);
+        let failed = changes.iter().find_map(|c| c.task()).unwrap();
+        assert_eq!(
+            (failed.id, failed.state, failed.ended_time),
+            (0, TaskState::Failed, Some(2))
+        );
+        s.tasks.insert(0, failed.clone());
+        let taken = collect(&s, 0, Caller(Some(1)), 3)
+            .unwrap()
+            .task()
+            .unwrap()
+            .clone();
+        assert_eq!(taken.collected_time, Some(3), "失败的结果上级取得到");
+        s.tasks.insert(0, taken);
+        // 重派没做成的子任务，整棵子树回到开着的样子
+        let changes = dispatch(&s, 2, 2, Caller(Some(1)), 4).unwrap();
+        s.tasks.insert(2, changes[0].task().unwrap().clone());
+        let changes = settle(&s, &[2], 5);
+        let revived = changes.iter().find_map(|c| c.task()).unwrap();
+        assert_eq!((revived.id, revived.state), (0, TaskState::Running));
+        assert_eq!(
+            (revived.ended_time, revived.collected_time),
+            (None, None),
+            "复活就不再带收尾和取走的痕迹"
+        );
+        s.tasks.insert(0, revived.clone());
+        let changes = report(&s, 2, 2, TaskState::Done, None, Some("这回成了".into()), 6).unwrap();
+        s.tasks
+            .insert(2, changes.iter().find_map(|c| c.task()).unwrap().clone());
+        let changes = settle(&s, &[2], 7);
+        let done = changes.iter().find_map(|c| c.task()).unwrap();
+        assert_eq!(
+            (done.id, done.state, done.ended_time),
+            (0, TaskState::Done, Some(7))
+        );
+        s.tasks.insert(0, done.clone());
+        let again = collect(&s, 0, Caller(Some(1)), 8).unwrap();
+        assert_eq!(
+            again.task().unwrap().collected_time,
+            Some(8),
+            "第二轮的结果照样取得到"
+        );
     }
 
     #[test]

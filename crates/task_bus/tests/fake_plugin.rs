@@ -1,8 +1,12 @@
 //! 假插件：`harness = false` 的测试目标，直接当插件进程跑。
 //!
-//! 不带 `--fake-plugin <模式>` 就立刻退出 0。带上 `ok` 模式就按插件协议说话：
+//! 不带 `--fake-plugin <模式>` 就立刻退出 0。带上模式就按插件协议说话：
 //! stdin 一行一个请求，stdout 一行一个回复；状态都放在环境变量
-//! `FAKE_PLUGIN_DIR` 指的目录里。
+//! `FAKE_PLUGIN_DIR` 指的目录里。模式有三种：
+//!
+//! - `ok`：规规矩矩的插件。
+//! - `bad-version`：握手回协议 99，握手过不去。
+//! - `fail-start`：`start` 一律回 `spawn_failed`。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -18,15 +22,19 @@ fn main() {
     let Some(mode) = mode else {
         std::process::exit(0);
     };
-    if mode != "ok" {
-        eprintln!("fake_plugin：不认识的模式 {mode}，这一版只支持 ok");
-        std::process::exit(2);
+    match mode.as_str() {
+        "ok" | "bad-version" | "fail-start" => serve(&mode),
+        other => {
+            eprintln!(
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start"
+            );
+            std::process::exit(2);
+        }
     }
-    serve_ok();
 }
 
-/// `ok` 模式：握手报协议 1，登记一个 `echo` 种类，然后一条一条答请求。
-fn serve_ok() {
+/// 按模式答请求：握手报出声明的认领规则，登记一个 `echo` 种类，一条一条答。
+fn serve(mode: &str) {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let stdin = std::io::stdin();
@@ -38,8 +46,11 @@ fn serve_ok() {
         };
         let id = request["id"].as_u64().unwrap_or(0);
         let method = request["method"].as_str().unwrap_or_default().to_owned();
-        let reply = handle(&method, &request["params"]);
-        if write_line(&mut out, &json!({"id": id, "ok": reply, "error": null})).is_err() {
+        let reply = match handle(mode, &method, &request["params"]) {
+            Ok(ok) => json!({"id": id, "ok": ok, "error": null}),
+            Err(error) => json!({"id": id, "ok": null, "error": error}),
+        };
+        if write_line(&mut out, &reply).is_err() {
             break;
         }
         if method == "hello" && !greeted {
@@ -57,25 +68,34 @@ fn serve_ok() {
     }
 }
 
-/// 一个请求换一个 `ok` 载荷。
-fn handle(method: &str, params: &Value) -> Value {
+/// 一个请求换一个载荷；错误回复走 `Err`。
+fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
     match method {
-        "hello" => json!({
-            "protocol": 1,
-            "detect": {"id_env": "HC_TERMINAL_ID", "env": []},
-        }),
-        "identify" => identify(params),
-        "start" => start(params),
+        "hello" => {
+            let protocol = if mode == "bad-version" { 99 } else { 1 };
+            Ok(json!({
+                "protocol": protocol,
+                "detect": {"id_env": "HC_TERMINAL_ID", "env": []},
+            }))
+        }
+        "identify" => Ok(identify(params)),
+        "start" => {
+            if mode == "fail-start" {
+                Err(json!({"kind": "spawn_failed", "message": "起不来", "hint": ""}))
+            } else {
+                Ok(start(params))
+            }
+        }
         "deliver" => {
             deliver(params);
-            json!({})
+            Ok(json!({}))
         }
         "stop" => {
             stop(params);
-            json!({})
+            Ok(json!({}))
         }
-        "probe" => probe(params),
-        other => json!({"unknown_method": other}),
+        "probe" => Ok(probe(params)),
+        other => Ok(json!({"unknown_method": other})),
     }
 }
 

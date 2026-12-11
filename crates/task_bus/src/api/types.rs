@@ -80,3 +80,58 @@ pub struct DiscoverParams {
     #[command(flatten)]
     pub caller: CallerEnv,
 }
+
+/// `agent.create` 的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct AgentCreateParams {
+    /// 要建的种类，`bus agent kinds` 里列的。
+    pub kind: String,
+    /// 工作目录，必须给。
+    #[arg(long)]
+    pub cwd: String,
+    /// 给人看的名字，缺省用种类名。
+    #[arg(long)]
+    pub name: Option<String>,
+    /// 用哪个插件；缺省先在调用方所在运行时的插件里找。
+    #[arg(long)]
+    pub plugin: Option<String>,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `agent.list` 的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct AgentListParams {
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `agent.kinds` 的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct AgentKindsParams {
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `agent.stop` 的参数：`id` 是 `r1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct AgentStopParams {
+    /// 要停的 Agent，`r1` 这样的地址。
+    pub id: String,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `agent.claim` 的参数：`id` 是 `r1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct AgentClaimParams {
+    /// 要认领的 Agent，`r1` 这样的地址。
+    pub id: String,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}

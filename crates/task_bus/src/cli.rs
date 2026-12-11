@@ -7,6 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::api::types::AgentCreateParams;
 use crate::client;
 use crate::paths::Paths;
 use crate::rpc::RpcError;
@@ -20,6 +21,11 @@ const SKILL: &str = include_str!("SKILL.md");
 
 /// 命令到它调用的方法；方法必须在 [`api::METHOD_NAMES`] 里，手册按这份清单逐条写。
 pub const COMMANDS: &[(&str, &str)] = &[
+    ("agent create", "agent.create"),
+    ("agent ls", "agent.list"),
+    ("agent kinds", "agent.kinds"),
+    ("agent stop", "agent.stop"),
+    ("agent claim", "agent.claim"),
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("schema", "rpc.discover"),
@@ -48,6 +54,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// 管 Agent：建、列、看种类、停、认领。
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
     /// 看常驻进程：status 会随手把它拉起来，stop 不会。
     Server {
         #[command(subcommand)]
@@ -58,6 +69,29 @@ enum Cmd {
     /// 起常驻进程。给 `bus` 自己用，一般不直接调。
     #[command(hide = true)]
     Serve,
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentAction {
+    /// 建 Agent：插件拉起实例，账本记下编号和映射。
+    Create {
+        #[command(flatten)]
+        params: AgentCreateParams,
+    },
+    /// 列出自己范围里的 Agent；操作者看整本账。
+    Ls,
+    /// 现在能建的种类。
+    Kinds,
+    /// 让插件停掉一个实例，账本记成 gone。
+    Stop {
+        /// 要停的 Agent，`r1` 这样的地址。
+        id: String,
+    },
+    /// 把一个 Agent 的映射换到这个终端。
+    Claim {
+        /// 要认领的 Agent，`r1` 这样的地址。
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -90,6 +124,7 @@ pub fn main() -> i32 {
                 1
             }
         },
+        Cmd::Agent { action } => run_agent(action, cli.json),
         Cmd::Schema => {
             let doc = api::openrpc();
             let human = serde_json::to_string_pretty(&doc).expect("文档编不出来");
@@ -168,6 +203,79 @@ fn run_stop(json_output: bool) -> i32 {
             0
         }
         Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `agent` 组命令：都先握手（客户端会把身份变量带上），再调对应的方法。
+fn run_agent(action: AgentAction, json_output: bool) -> i32 {
+    let Some(paths) = paths_or_report() else {
+        return 1;
+    };
+    let (method, params): (&str, Value) = match action {
+        AgentAction::Create { params: p } => (
+            "agent.create",
+            json!({
+                "kind": p.kind,
+                "cwd": p.cwd,
+                "name": p.name,
+                "plugin": p.plugin,
+            }),
+        ),
+        AgentAction::Ls => ("agent.list", json!({})),
+        AgentAction::Kinds => ("agent.kinds", json!({})),
+        AgentAction::Stop { id } => ("agent.stop", json!({ "id": id })),
+        AgentAction::Claim { id } => ("agent.claim", json!({ "id": id })),
+    };
+    match client::call(&paths, method, params) {
+        Ok(result) => {
+            let human = agent_line(method, &result);
+            output::print(
+                &Out {
+                    json: result,
+                    human,
+                },
+                json_output,
+            );
+            0
+        }
+        Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `agent` 命令成功结果的一行文字。
+fn agent_line(method: &str, result: &Value) -> String {
+    match method {
+        "agent.create" => format!(
+            "已建 {}（{}），运行时 ID 是 {}",
+            result["id"].as_str().unwrap_or("?"),
+            result["name"].as_str().unwrap_or(""),
+            result["runtime_id"].as_str().unwrap_or("?"),
+        ),
+        "agent.list" => {
+            let list = result.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                return "没有 Agent".to_owned();
+            }
+            let ids: Vec<&str> = list
+                .iter()
+                .map(|a| a["id"].as_str().unwrap_or("?"))
+                .collect();
+            format!("{}（{}）", list.len(), ids.join("、"))
+        }
+        "agent.kinds" => {
+            let list = result.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                return "没有能建的种类".to_owned();
+            }
+            let names: Vec<&str> = list
+                .iter()
+                .map(|k| k["name"].as_str().unwrap_or("?"))
+                .collect();
+            format!("能建的种类：{}", names.join("、"))
+        }
+        "agent.stop" => format!("{} 已停", result["id"].as_str().unwrap_or("?")),
+        "agent.claim" => format!("{} 已认领到这个终端", result["id"].as_str().unwrap_or("?")),
+        _ => String::new(),
     }
 }
 

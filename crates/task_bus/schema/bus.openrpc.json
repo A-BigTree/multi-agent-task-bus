@@ -1,6 +1,138 @@
 {
   "components": {
     "schemas": {
+      "AgentClaimParams": {
+        "description": "`agent.claim` 的参数：`id` 是 `r1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要认领的 Agent，`r1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "AgentCreateParams": {
+        "description": "`agent.create` 的参数。",
+        "properties": {
+          "cwd": {
+            "description": "工作目录，必须给。",
+            "type": "string"
+          },
+          "kind": {
+            "description": "要建的种类，`bus agent kinds` 里列的。",
+            "type": "string"
+          },
+          "name": {
+            "description": "给人看的名字，缺省用种类名。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin": {
+            "description": "用哪个插件；缺省先在调用方所在运行时的插件里找。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "cwd"
+        ],
+        "type": "object"
+      },
+      "AgentKindsParams": {
+        "description": "`agent.kinds` 的参数。",
+        "type": "object"
+      },
+      "AgentListParams": {
+        "description": "`agent.list` 的参数。",
+        "type": "object"
+      },
+      "AgentStopParams": {
+        "description": "`agent.stop` 的参数：`id` 是 `r1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要停的 Agent，`r1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "AgentView": {
+        "description": "一条 Agent 记录的线上形状。",
+        "properties": {
+          "busy": {
+            "description": "手上有没有正在干的活。",
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "extra": {
+            "description": "插件报的扩展信息，没有就是空对象。"
+          },
+          "id": {
+            "description": "`r1` 这样的地址。",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "description": "`joined`（自己加进来的）或 `created`（总线拉起的）。",
+            "type": "string"
+          },
+          "owner": {
+            "description": "创建者的地址，操作者建的就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "description": "运行时标识，就是插件名。",
+            "type": "string"
+          },
+          "runtime_id": {
+            "description": "运行时那边的标识，拉起后才有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`starting`、`idle`、`gone`。",
+            "type": "string"
+          },
+          "under_task": {
+            "description": "建在哪个任务之下，`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "runtime",
+          "state",
+          "origin",
+          "cwd",
+          "extra",
+          "busy"
+        ],
+        "type": "object"
+      },
       "DiscoverParams": {
         "description": "`rpc.discover` 的参数。",
         "type": "object"
@@ -40,6 +172,35 @@
           "version",
           "identity_env",
           "methods"
+        ],
+        "type": "object"
+      },
+      "KindView": {
+        "description": "一类可拉起种类的线上形状。",
+        "properties": {
+          "command": {
+            "description": "拉起命令，插件可以不报。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "runtime": {
+            "description": "哪个插件（运行时）能建它。",
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "runtime",
+          "summary",
+          "command"
         ],
         "type": "object"
       },
@@ -183,6 +344,245 @@
       "result": {
         "name": "result",
         "schema": true
+      }
+    },
+    {
+      "description": "建一个 Agent：插件拉起实例，账本记下映射。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.create",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentCreateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentView"
+        }
+      }
+    },
+    {
+      "description": "自己范围里的 Agent；操作者看整本账。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.list",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AgentView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "现在能建的种类。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.kinds",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentKindsParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/KindView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "让插件停掉一个实例，账本记成 gone。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
+        }
+      ],
+      "name": "agent.stop",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentStopParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentView"
+        }
+      }
+    },
+    {
+      "description": "把一个 Agent 的映射换到调用方现在的终端。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_claimable"
+          },
+          "message": "not_claimable"
+        }
+      ],
+      "name": "agent.claim",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentClaimParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentView"
+        }
       }
     }
   ],

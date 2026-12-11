@@ -11,6 +11,61 @@
 `invalid_params` 6、状态冲突类 9、其余 1。要查方法的确切参数和返回值，
 用 `bus schema`。
 
+## bus agent create <种类> --cwd <目录> [--name 名字] [--plugin 插件]
+
+建一个 Agent：让插件拉起一个实例，账本记下编号和映射，状态从 starting
+走到 idle。目录必须给。种类是 `bus agent kinds` 里列的；缺省用调用方
+所在运行时的插件建，它没有这个种类而别的插件恰好只有一个同名种类时，
+就用那个插件；名字缺省用种类名。
+
+什么时候用：手头的活要分给下级去做。
+
+`--json` 后的字段：`id`（`r2` 这样的编号）、`name`、`runtime`（插件名）、
+`runtime_id`（运行时那边的标识）、`state`、`origin`（`created`）、
+`owner`（创建者的编号）、`under_task`、`cwd`、`extra`、`busy`。
+
+## bus agent ls
+
+列出自己范围里的 Agent：它自己、它创建的，还有它经手任务的子树里挂着
+的；操作者看整本账。已经 `gone` 的也在列，看 `state` 分辨。
+
+什么时候用：挑一个能接活的 Agent，或者看自己名下有哪些。
+
+`--json` 后的字段：数组，每项同 `bus agent create` 的返回；`origin` 是
+`joined`（自己加进来的）或 `created`（总线拉起的），`busy` 表示手上
+有没有正在干的活。
+
+## bus agent kinds
+
+现在能建的种类：名字、运行时、说明、创建命令。内容来自插件登记，
+不落账。
+
+什么时候用：建 Agent 之前看有什么种类、每种是干什么的。
+
+`--json` 后的字段：数组，每项是 `name`、`runtime`（哪个插件能建）、
+`summary`、`command`（拉起命令，可能为空）。
+
+## bus agent stop <r>
+
+让插件停掉这个实例，账本记成 `gone`。谁能停：创建它的人、它自己、
+操作者，以及它所在任务子树的经手人。不在的不能再停（`gone`，退出
+码 9）。名下的任务不会跟着消失，要继续就得重派。
+
+什么时候用：下级卡死了，或者活干完收摊。
+
+`--json` 后的字段：同 `bus agent create`，`state` 是 `gone`。
+
+## bus agent claim <r>
+
+认领：把这个 Agent 的映射换成调用方现在的终端，旧终端从此算新来的。
+换一个终端接着干一个 Agent 的活时用。调用方名下已经有东西（创建的
+Agent、任务）时被拒（`not_claimable`，退出码 9）；对应着一条名下没有
+东西的空记录时，那条空记录作废。
+
+什么时候用：旧终端关了，在新终端里接手原来的编号。
+
+`--json` 后的字段：同 `bus agent create`，`runtime_id` 是现在这个终端的。
+
 ## bus server status
 
 看常驻进程和各插件的状态。没有常驻进程时，这条命令会顺手把它拉起来再回

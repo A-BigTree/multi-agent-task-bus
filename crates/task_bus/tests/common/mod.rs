@@ -96,9 +96,15 @@ impl Session {
         }
     }
 
-    /// 跑 `bus`，断言成功，解析标准输出。靠追加 `--json` 拿到机器输出。
+    /// 跑 `bus`，断言成功，解析标准输出。参数里没带 `--json` 就补一个，
+    /// 靠它拿到机器输出。
     pub fn json(&self, args: &[&str]) -> Value {
-        let output = self.bus(&[args, &["--json"]].concat());
+        let args: Vec<&str> = if args.contains(&"--json") {
+            args.to_vec()
+        } else {
+            [args, &["--json"]].concat()
+        };
+        let output = self.bus(&args);
         assert!(
             output.status.success(),
             "`bus {}` 应该成功，却失败了：{}",
@@ -133,10 +139,9 @@ impl Session {
         (output.status.code().unwrap_or(-1), value["error"].clone())
     }
 
-    // 下面几个方法是夹具契约的一部分，派工（任务 10、11）的用例才会用到，
-    // 这里先压住 dead_code。
+    // 下面几个方法是夹具契约的一部分，后面任务的用例还会用到
+    // （`set_env`、`wait_until` 眼下还没人用），先压住 dead_code。
 
-    #[allow(dead_code)]
     /// 设或清 `HC_TERMINAL_ID`。
     pub fn as_terminal(&mut self, id: Option<&str>) {
         match id {
@@ -161,17 +166,36 @@ impl Session {
         Paths::from_root(self.root().join("home"))
     }
 
-    #[allow(dead_code)]
     /// 假插件放状态文件的目录。
     pub fn fake_dir(&self) -> PathBuf {
         self.root().join("fake")
     }
 
-    #[allow(dead_code)]
     /// 读假插件的一个状态文件，不存在当空串。
     pub fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.fake_dir().join(name)).unwrap_or_default()
     }
+}
+
+/// 写好配置，把 `t1` 和 `t2` 写进名单，以 `t1` 的身份建一个执行 Agent
+/// （`bus agent create echo --cwd /repo --name worker`），返回它的编号和
+/// 运行时 ID（`"r2"`、`"t2"`）；之后 `s` 的身份留在 `t1`。
+pub fn master_and_worker(s: &mut Session, mode: &str) -> (String, String) {
+    s.config(mode);
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let agent = s.json(&[
+        "agent", "create", "echo", "--cwd", "/repo", "--name", "worker",
+    ]);
+    let id = agent["id"]
+        .as_str()
+        .expect("agent create 回了编号")
+        .to_owned();
+    let runtime_id = agent["runtime_id"]
+        .as_str()
+        .expect("agent create 回了运行时 ID")
+        .to_owned();
+    (id, runtime_id)
 }
 
 impl Drop for Session {

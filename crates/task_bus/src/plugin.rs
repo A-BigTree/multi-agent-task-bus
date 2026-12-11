@@ -332,7 +332,8 @@ fn handle_notification(
 #[derive(Clone)]
 struct PluginEntry {
     state: PluginState,
-    /// 握手里插件声明的认领规则，只有握手过了才有。
+    /// 插件在 hello 里声明的认领规则；只要回过 hello 就有，握手成没成不影响——
+    /// 认人要靠它分辨「插件挂了的终端」。
     detect: Option<Detect>,
     /// 和插件的连接；拉不起来或者握手失败就没有。
     conn: Option<ConnHandle>,
@@ -394,14 +395,16 @@ impl Host {
         (host, receiver)
     }
 
-    /// 各个就绪插件的认领规则：插件名和它声明的环境变量。
+    /// 各个报过认领规则的插件：插件名和它声明的环境变量。
+    ///
+    /// 不止就绪的：插件挂了，它声明过的变量也算数——调用方环境里带着它
+    /// 声明的变量就得报错，不能把调用方当成操作者（设计第 5.2 节）。
     pub fn identity_vars(&self) -> Vec<(String, Detect)> {
         self.inner
             .plugins
             .lock()
             .expect("插件表的锁没被毒")
             .iter()
-            .filter(|(_, entry)| entry.state == PluginState::Ready)
             .filter_map(|(name, entry)| entry.detect.clone().map(|detect| (name.clone(), detect)))
             .collect()
     }
@@ -483,6 +486,14 @@ impl Launch {
             .map_err(|error| error.to_string())?;
         let hello: HelloOk = serde_json::from_value(reply)
             .map_err(|error| format!("hello 的回答形状不对：{error}"))?;
+        // 认领规则先记下：哪怕协议对不上、握手失败，认人也要知道这个插件
+        // 看哪几个变量，好在调用方带着它们时报「插件不可用」而不是当操作者。
+        {
+            let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
+            if let Some(entry) = plugins.get_mut(&self.name) {
+                entry.detect = Some(hello.detect.clone());
+            }
+        }
         if hello.protocol != PROTOCOL {
             return Err(format!(
                 "插件只认协议 {}，总线是 {PROTOCOL}",

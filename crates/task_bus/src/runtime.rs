@@ -1,4 +1,472 @@
-//! 运行时：吃账本快照、吐答案和变更的纯规则，不碰 IO。
+//! 运行时：[`Core`] 是常驻进程的核心，认人、记账、调插件都从它走；
+//! [`flow`] 和 [`rules`] 是不碰 IO 的纯规则，被 [`Core`] 和后面的命令吃。
 
 pub mod flow;
 pub mod rules;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::api::types::AgentCreateParams;
+use crate::config::Config;
+use crate::model::{Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, agent_addr, now_ms};
+use crate::paths::Paths;
+use crate::plugin::{Host, PluginState};
+use crate::plugin_proto::{IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams};
+use crate::runtime::rules::Target;
+use crate::store::{AgentDraft, Change, Snapshot, Store};
+use crate::view::{AgentView, KindView};
+
+/// 常驻进程的核心：账本、配置、插件宿主都在手上。
+pub struct Core {
+    pub store: Store,
+    pub paths: Paths,
+    pub config: Config,
+    pub plugins: Host,
+    pub started: Instant,
+}
+
+/// 认领的一个候选：哪个插件认的，插件报了什么，或者账本对上的编号。
+struct Claim {
+    plugin: String,
+    /// 插件的回答；对上账本时没有。
+    ok: Option<IdentifyOk>,
+    ledger_id: Option<Id>,
+}
+
+impl Core {
+    /// 打开账本、拉起插件宿主。常驻进程起步时调一次。
+    ///
+    /// 插件的通知这一版不消费（宿主自己记日志），等对账的后台任务来接。
+    pub async fn open(paths: &Paths, config: &Config) -> Result<Arc<Core>, Error> {
+        let store = Store::open(&paths.db)
+            .await
+            .map_err(|error| Error::Store(format!("打不开账本：{error}")))?;
+        let (plugins, incoming) = Host::start(config, &paths.root, &paths.logs);
+        drop(incoming);
+        Ok(Arc::new(Core {
+            store,
+            paths: paths.clone(),
+            config: config.clone(),
+            plugins,
+            started: Instant::now(),
+        }))
+    }
+
+    /// 认人（设计第 5.2 节）：看调用方环境里带着哪个插件声明的 ID 变量。
+    ///
+    /// 带着而插件不 ready，报错不降级；「运行时、运行时里的 ID」对上账本
+    /// 就是它；对不上问插件，认领了就记一条 `joined`，报的 `runtime_id`
+    /// 和环境对不上算插件出错；两个插件都认领是 `ambiguous_runtime`；
+    /// 没人认领，调用方是操作者。
+    pub async fn identify(&self, caller_env: &BTreeMap<String, String>) -> Result<Caller, Error> {
+        let s = self.store.snapshot().await?;
+        let mut claims: Vec<Claim> = Vec::new();
+        for (plugin, detect) in self.plugins.identity_vars() {
+            let Some(value) = caller_env.get(&detect.id_env) else {
+                continue;
+            };
+            let state = self.plugins.state(&plugin);
+            if state != PluginState::Ready {
+                return Err(Error::Unavailable(format!(
+                    "调用方环境带着插件 {plugin} 声明的 {}，但它现在是 {}，认不了人",
+                    detect.id_env,
+                    state.label()
+                )));
+            }
+            if let Some(a) = rules::live_agent_by_mapping(&s, &plugin, value) {
+                claims.push(Claim {
+                    plugin,
+                    ok: None,
+                    ledger_id: Some(a.id),
+                });
+                continue;
+            }
+            let mut env = BTreeMap::new();
+            env.insert(detect.id_env.clone(), value.clone());
+            for name in &detect.env {
+                if let Some(value) = caller_env.get(name) {
+                    env.insert(name.clone(), value.clone());
+                }
+            }
+            let params = serde_json::to_value(IdentifyParams { env })
+                .map_err(|error| Error::Io(format!("identify 的参数编不出来：{error}")))?;
+            let reply = self.plugins.call(&plugin, "identify", params).await?;
+            let ok: IdentifyOk = serde_json::from_value(reply).map_err(|error| Error::Plugin {
+                kind: "internal".to_owned(),
+                message: format!("插件 {plugin} 的 identify 回答形状不对：{error}"),
+                hint: String::new(),
+            })?;
+            if !ok.claimed() {
+                continue;
+            }
+            if ok.runtime_id != *value {
+                return Err(Error::Plugin {
+                    kind: "internal".to_owned(),
+                    message: format!(
+                        "插件 {plugin} 认领的 {} 和环境里的 {value} 不一致",
+                        ok.runtime_id
+                    ),
+                    hint: String::new(),
+                });
+            }
+            claims.push(Claim {
+                plugin,
+                ok: Some(ok),
+                ledger_id: None,
+            });
+        }
+        match claims.as_slice() {
+            [] => Ok(Caller(None)),
+            [one] => match one.ledger_id {
+                Some(id) => Ok(Caller(Some(id))),
+                None => {
+                    let ok = one.ok.as_ref().expect("认领的候选带着插件的回答");
+                    let agent = self
+                        .store
+                        .insert_agent(&AgentDraft {
+                            runtime: one.plugin.clone(),
+                            runtime_id: Some(ok.runtime_id.clone()),
+                            name: ok.name.clone(),
+                            origin: AgentOrigin::Joined,
+                            state: AgentState::Idle,
+                            cwd: ok.cwd.clone(),
+                            extra_info: if ok.extra.is_null() {
+                                None
+                            } else {
+                                Some(ok.extra.clone())
+                            },
+                            ..AgentDraft::default()
+                        })
+                        .await?;
+                    tracing::info!(
+                        agent = %agent_addr(agent.id),
+                        plugin = %one.plugin,
+                        runtime_id = %ok.runtime_id,
+                        "认领了新终端"
+                    );
+                    Ok(Caller(Some(agent.id)))
+                }
+            },
+            [one, two, ..] => Err(Error::Conflict {
+                kind: "ambiguous_runtime",
+                message: format!("插件 {} 和 {} 都认领了这个调用方", one.plugin, two.plugin),
+                hint: String::new(),
+            }),
+        }
+    }
+
+    /// 建 Agent（设计第 8 节）：解析种类，先记一笔 `starting` 再拉起，
+    /// 回来记运行时 ID、转 `idle`；拉不起来就把同一条记成 `gone`，错误原样回。
+    pub async fn agent_create(
+        &self,
+        by: Caller,
+        p: &AgentCreateParams,
+    ) -> Result<AgentView, Error> {
+        let s = self.store.snapshot().await?;
+        let caller_runtime =
+            by.0.and_then(|id| s.agents.get(&id))
+                .map(|a| a.runtime.clone());
+        let preferred = p.plugin.clone().or(caller_runtime);
+        let (plugin, kind) = self.resolve_kind(preferred.as_deref(), &p.kind)?;
+        // 建它的时候创建者手里拿着的任务。
+        let under_task_id = by.0.and_then(|id| rules::held_task(&s, id)).map(|t| t.id);
+        let mut agent = self
+            .store
+            .insert_agent(&AgentDraft {
+                runtime: plugin.clone(),
+                name: p.name.clone().unwrap_or_else(|| kind.name.clone()),
+                origin: AgentOrigin::Created,
+                owner_id: by.0,
+                under_task_id,
+                state: AgentState::Starting,
+                cwd: p.cwd.clone(),
+                ..AgentDraft::default()
+            })
+            .await?;
+        let params = serde_json::to_value(StartParams {
+            instance: agent_addr(agent.id),
+            kind: kind.name.clone(),
+            name: agent.name.clone(),
+            cwd: p.cwd.clone(),
+            env: BTreeMap::new(),
+        })
+        .map_err(|error| Error::Io(format!("start 的参数编不出来：{error}")))?;
+        match self.plugins.call(&plugin, "start", params).await {
+            Ok(reply) => {
+                let ok: StartOk = serde_json::from_value(reply).map_err(|error| {
+                    // 回答形状不对：账上留着拉起中，等对账收拾（设计第 10.4 节）。
+                    Error::Plugin {
+                        kind: "internal".to_owned(),
+                        message: format!("插件 {plugin} 的 start 回答形状不对：{error}"),
+                        hint: String::new(),
+                    }
+                })?;
+                agent.runtime_id = Some(ok.runtime_id);
+                agent.state = AgentState::Idle;
+                agent.update_time = now_ms();
+                self.store.apply(&[Change::Agent(agent.clone())]).await?;
+            }
+            Err(error) => {
+                agent.state = AgentState::Gone;
+                agent.gone_reason = Some(error.to_string());
+                agent.update_time = now_ms();
+                self.store.apply(&[Change::Agent(agent.clone())]).await?;
+                return Err(error);
+            }
+        }
+        let s = self.store.snapshot().await?;
+        Ok(crate::view::agent(&agent, &s))
+    }
+
+    /// 范围里的 Agent（设计第 6 节）；操作者看整本账。
+    pub async fn agent_list(&self, by: Caller) -> Result<Vec<AgentView>, Error> {
+        let s = self.store.snapshot().await?;
+        Ok(s.agents
+            .values()
+            .filter(|a| rules::visible(&s, by.clone(), Target::Agent(a.id)))
+            .map(|a| crate::view::agent(a, &s))
+            .collect())
+    }
+
+    /// 现在能建的种类：各插件登记的，不落账。
+    pub async fn agent_kinds(&self, _by: Caller) -> Result<Vec<KindView>, Error> {
+        let mut kinds = Vec::new();
+        for name in self.config.plugin.keys() {
+            for k in self.plugins.kinds(name) {
+                kinds.push(KindView {
+                    name: k.name,
+                    runtime: name.clone(),
+                    summary: k.summary,
+                    command: k.command,
+                });
+            }
+        }
+        Ok(kinds)
+    }
+
+    /// 停掉一个 Agent：先让插件停，再把账记成 `gone`。插件那边的错误
+    /// 原样回，账不动；停了之后名下的任务原样留着（设计第 6 节）。
+    pub async fn agent_stop(&self, by: Caller, id: Id) -> Result<AgentView, Error> {
+        let s = self.store.snapshot().await?;
+        let mut agent = s
+            .agents
+            .get(&id)
+            .ok_or_else(|| Error::NotFound(agent_addr(id)))?
+            .clone();
+        if agent.state == AgentState::Gone {
+            return Err(conflict(
+                "gone",
+                format!("{} 已经不在了", agent_addr(id)),
+                "",
+            ));
+        }
+        if !can_stop(&s, &by, &agent) {
+            return Err(Error::NotFound(agent_addr(id)));
+        }
+        let params = serde_json::to_value(StopParams {
+            instance: agent_addr(id),
+            runtime_id: agent.runtime_id.clone().unwrap_or_default(),
+        })
+        .map_err(|error| Error::Io(format!("stop 的参数编不出来：{error}")))?;
+        self.plugins.call(&agent.runtime, "stop", params).await?;
+        agent.state = AgentState::Gone;
+        agent.gone_reason = Some("手动停止".to_owned());
+        agent.update_time = now_ms();
+        self.store.apply(&[Change::Agent(agent.clone())]).await?;
+        let s = self.store.snapshot().await?;
+        Ok(crate::view::agent(&agent, &s))
+    }
+
+    /// 认领（设计第 6 节）：把 `id` 的映射换成调用方现在的终端。
+    /// 调用方名下有东西的被拒；对应着一条空记录时让位——joined 的删掉，
+    /// created 的把映射让出来、记录留着（它是总线拉起的真实例）。
+    pub async fn agent_claim(&self, by: Caller, id: Id) -> Result<AgentView, Error> {
+        let s = self.store.snapshot().await?;
+        let Some(me) = by.0 else {
+            return Err(conflict(
+                "not_claimable",
+                "操作者没有运行时身份，认不了领",
+                "",
+            ));
+        };
+        let mine = s
+            .agents
+            .get(&me)
+            .ok_or_else(|| Error::NotFound(agent_addr(me)))?
+            .clone();
+        let mut target = s
+            .agents
+            .get(&id)
+            .ok_or_else(|| Error::NotFound(agent_addr(id)))?
+            .clone();
+        if target.state == AgentState::Gone {
+            return Err(conflict(
+                "gone",
+                format!("{} 已经不在了", agent_addr(id)),
+                "",
+            ));
+        }
+        if id == me {
+            return Err(conflict(
+                "not_claimable",
+                format!("{} 就是调用方自己", agent_addr(id)),
+                "",
+            ));
+        }
+        let has_stuff = s
+            .agents
+            .values()
+            .any(|a| a.owner_id == Some(me) && a.state != AgentState::Gone)
+            || s.tasks
+                .values()
+                .any(|t| t.owner_id == Some(me) || t.assignee_id == Some(me));
+        if has_stuff {
+            return Err(conflict(
+                "not_claimable",
+                format!("{} 名下还有东西，不能认领别的", agent_addr(me)),
+                "先把手里的任务交代清楚",
+            ));
+        }
+        target.runtime = mine.runtime.clone();
+        target.runtime_id = mine.runtime_id.clone();
+        target.update_time = now_ms();
+        // 自己的记录让位：joined 的空记录删掉；created 的是总线拉起的真
+        // 实例，记录留着，只把映射让出来。先让位再改目标的映射，同一个
+        // 事务里，活着的 (runtime, runtime_id) 映射始终只有一份。
+        let mut changes = Vec::new();
+        match mine.origin {
+            AgentOrigin::Joined => changes.push(Change::DeleteAgent(me)),
+            AgentOrigin::Created => {
+                let mut husk = mine;
+                husk.runtime_id = None;
+                husk.update_time = now_ms();
+                changes.push(Change::Agent(husk));
+            }
+        }
+        changes.push(Change::Agent(target.clone()));
+        self.store.apply(&changes).await?;
+        let s = self.store.snapshot().await?;
+        Ok(crate::view::agent(&target, &s))
+    }
+
+    /// 找种类：先在指定的插件（`--plugin`，缺省调用方所在运行时）里找，
+    /// 找不到而别的插件有且只有一个同名的就用它；都不行回 `not_found`。
+    fn resolve_kind(&self, preferred: Option<&str>, kind: &str) -> Result<(String, Kind), Error> {
+        if let Some(name) = preferred {
+            for k in self.plugins.kinds(name) {
+                if k.name == kind {
+                    return Ok((name.to_owned(), k));
+                }
+            }
+        }
+        let mut others: Vec<(String, Kind)> = Vec::new();
+        for name in self.config.plugin.keys() {
+            if Some(name.as_str()) == preferred {
+                continue;
+            }
+            for k in self.plugins.kinds(name) {
+                if k.name == kind {
+                    others.push((name.clone(), k));
+                }
+            }
+        }
+        match others.as_slice() {
+            [(name, k)] => Ok((name.clone(), k.clone())),
+            [] => Err(Error::NotFound(format!("种类 {kind} 不存在"))),
+            _ => Err(Error::NotFound(format!(
+                "种类 {kind} 在几个插件里都有，用 --plugin 挑一个"
+            ))),
+        }
+    }
+}
+
+/// 谁能停这个 Agent（设计第 6 节的表）：创建它的人、它自己、操作者，
+/// 以及它所在任务子树的经手人。
+fn can_stop(s: &Snapshot, by: &Caller, a: &Agent) -> bool {
+    let Some(me) = by.0 else {
+        return true; // 操作者
+    };
+    if a.owner_id == Some(me) || a.id == me {
+        return true;
+    }
+    // 它挂在哪个任务下（建在之下，或者正干着），那个任务的经手人能停它。
+    let attached = a
+        .under_task_id
+        .or_else(|| rules::held_task(s, a.id).map(|t| t.id));
+    attached.is_some_and(|u| rules::manager_of(s, u) == *by)
+}
+
+/// 一条 `Conflict` 错误。
+fn conflict(kind: &'static str, message: impl Into<String>, hint: impl Into<String>) -> Error {
+    Error::Conflict {
+        kind,
+        message: message.into(),
+        hint: hint.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{Caller, TaskState};
+    use crate::runtime::flow::{agent, task};
+    use crate::store::Snapshot;
+
+    use super::*;
+
+    /// `r1` 主控；`j5` 归它建、派给 `r3` 进行中；`r2`、`r4` 都建在 `j5` 之下，
+    /// `r2` 是 `r1` 建的，`r4` 是 `r2` 建的。
+    fn fixture() -> Snapshot {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(1, agent(1, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), Some(5)));
+        s.agents
+            .insert(3, agent(3, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(4, agent(4, AgentOrigin::Created, Some(2), Some(5)));
+        s.tasks
+            .insert(5, task(5, None, Some(1), Some(3), TaskState::Running));
+        s
+    }
+
+    #[test]
+    fn stop_permissions_follow_the_design_table() {
+        let s = fixture();
+        let can = |by: Caller, id: Id| can_stop(&s, &by, &s.agents[&id]);
+        assert!(can(Caller(Some(1)), 2), "创建者能停");
+        assert!(can(Caller(Some(2)), 2), "自己能停");
+        assert!(can(Caller(None), 2), "操作者能停");
+        assert!(
+            can(Caller(Some(3)), 4),
+            "任务子树的经手人能停子树里的 Agent"
+        );
+        assert!(can(Caller(Some(2)), 4), "创建它的人也能停");
+        assert!(!can(Caller(Some(4)), 2), "外人不能停");
+        assert!(
+            !can(Caller(Some(1)), 4),
+            "任务的创建者不在表里，不能停别人建的 Agent"
+        );
+    }
+
+    #[test]
+    fn the_manager_of_a_task_can_stop_the_agent_holding_it() {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(3, agent(3, AgentOrigin::Joined, None, None));
+        s.tasks
+            .insert(5, task(5, None, None, Some(2), TaskState::Running));
+        s.tasks
+            .insert(7, task(7, Some(5), None, Some(3), TaskState::Running));
+        // r3 没建在哪个任务下，正干着 j7；j5 被 r2 持有，j7 的经手人是 r2。
+        assert!(
+            can_stop(&s, &Caller(Some(2)), &s.agents[&3]),
+            "经手人能停正干着它任务的 Agent"
+        );
+        assert!(!can_stop(&s, &Caller(Some(3)), &s.agents[&2]));
+    }
+}

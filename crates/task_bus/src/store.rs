@@ -53,6 +53,8 @@ pub enum Change {
     /// 任务整行覆盖，可选地带一条状态流转记录。
     Task(Task, Option<Event>),
     Note(Note),
+    /// 删掉一条 Agent 记录（认领时作废调用方的空记录用）。
+    DeleteAgent(Id),
 }
 
 impl Change {
@@ -376,6 +378,15 @@ impl Store {
                     .bind(note.create_time)
                     .execute(&mut *tx)
                     .await?;
+                }
+                Change::DeleteAgent(id) => {
+                    let result = sqlx::query("DELETE FROM agents WHERE id = ?1")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                    if result.rows_affected() == 0 {
+                        return Err(Error::NotFound(agent_addr(*id)));
+                    }
                 }
             }
         }

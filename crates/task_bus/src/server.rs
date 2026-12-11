@@ -19,7 +19,7 @@ use crate::paths::Paths;
 use crate::platform::unix::try_lock;
 use crate::plugin::{Host, PluginState};
 use crate::rpc::{self, RpcError};
-use crate::store::Store;
+use crate::runtime::Core;
 
 /// 等插件宿主稳定的上限，和插件握手的 10 秒兜底对齐。
 const HOST_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,10 +43,6 @@ async fn run(paths: Paths) -> io::Result<()> {
     if let Err(error) = paths.create_dirs() {
         return give_up(&paths, RpcError::internal(format!("建目录失败：{error}")));
     }
-    let store = match Store::open(&paths.db).await {
-        Ok(store) => store,
-        Err(error) => return give_up(&paths, RpcError::internal(format!("打不开账本：{error}"))),
-    };
     let config = match Config::load(&paths.config) {
         Ok(config) => config,
         Err(error) => return give_up(&paths, error.rpc()),
@@ -71,14 +67,13 @@ async fn run(paths: Paths) -> io::Result<()> {
     api::mark_started();
     tracing::info!(pid = std::process::id(), root = %paths.root.display(), "常驻进程启动");
 
-    let (host, incoming) = Host::start(&config, &paths.root, &paths.logs);
-    // 插件的动静这一版只在日志里看（宿主自己会记 warn），通知先不消费。
-    drop(incoming);
-    wait_until_settled(&host, &config).await;
+    let core = match Core::open(&paths, &config).await {
+        Ok(core) => core,
+        Err(error) => return give_up(&paths, error.rpc()),
+    };
+    wait_until_settled(&core.plugins, &config).await;
     tracing::info!("插件都稳定了，开始接收连接");
 
-    let paths = Arc::new(paths);
-    let config = Arc::new(config);
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     loop {
         tokio::select! {
@@ -86,9 +81,7 @@ async fn run(paths: Paths) -> io::Result<()> {
                 let (stream, _) = accepted?;
                 let task = Connection {
                     stream,
-                    paths: Arc::clone(&paths),
-                    config: Arc::clone(&config),
-                    host: host.clone(),
+                    core: Arc::clone(&core),
                     shutdown: shutdown.clone(),
                     socket: paths.socket.clone(),
                 };
@@ -99,7 +92,7 @@ async fn run(paths: Paths) -> io::Result<()> {
     }
     let _ = std::fs::remove_file(&paths.socket);
     tracing::info!("常驻进程退出");
-    drop(store);
+    drop(core);
     drop(lock);
     drop(log_guard);
     Ok(())
@@ -131,9 +124,7 @@ async fn wait_until_settled(host: &Host, config: &Config) {
 /// 一条连接：第一条消息必须是 `hello`，之后逐条分派；`server.stop` 回完就收摊。
 struct Connection {
     stream: UnixStream,
-    paths: Arc<Paths>,
-    config: Arc<Config>,
-    host: Host,
+    core: Arc<Core>,
     shutdown: watch::Sender<bool>,
     socket: std::path::PathBuf,
 }
@@ -141,9 +132,10 @@ struct Connection {
 impl Connection {
     async fn serve(self) {
         let call = Call {
-            paths: &self.paths,
-            config: &self.config,
-            plugins: &self.host,
+            paths: &self.core.paths,
+            config: &self.core.config,
+            plugins: &self.core.plugins,
+            core: &self.core,
         };
         let (reader, mut writer) = tokio::io::split(self.stream);
         let mut lines = BufReader::new(reader).lines();

@@ -140,7 +140,7 @@ fn answer_of(s: &Snapshot, holder: Option<Id>, task: Option<&Task>) -> Caller {
 }
 
 /// `id` 在不在这棵子树里（`root` 自己也算）；走过的编号记下来，遇到环就停。
-fn in_subtree(s: &Snapshot, root: Id, id: Id) -> bool {
+pub(crate) fn in_subtree(s: &Snapshot, root: Id, id: Id) -> bool {
     let mut seen = Vec::new();
     let mut cur = Some(id);
     while let Some(x) = cur {

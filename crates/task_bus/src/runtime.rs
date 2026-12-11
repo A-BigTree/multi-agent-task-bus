@@ -506,7 +506,7 @@ impl Core {
         Ok(s.tasks
             .values()
             .filter(|t| all || !t.state.is_end())
-            .filter(|t| under.is_none_or(|root| in_subtree(&s, root, t.id)))
+            .filter(|t| under.is_none_or(|root| rules::in_subtree(&s, root, t.id)))
             .filter(|t| rules::visible(&s, by.clone(), Target::Task(t.id)))
             .map(crate::view::task)
             .collect())
@@ -686,23 +686,6 @@ struct Delivery {
     instance: String,
     runtime_id: String,
     text: String,
-}
-
-/// `id` 在不在这棵子树里（`root` 自己也算）；走过的编号记下来，遇到环就停。
-fn in_subtree(s: &Snapshot, root: Id, id: Id) -> bool {
-    let mut seen = Vec::new();
-    let mut cur = Some(id);
-    while let Some(x) = cur {
-        if x == root {
-            return true;
-        }
-        if seen.contains(&x) {
-            return false; // 环，停
-        }
-        seen.push(x);
-        cur = s.tasks.get(&x).and_then(|t| t.parent_id);
-    }
-    false
 }
 
 /// 一条 `Conflict` 错误。

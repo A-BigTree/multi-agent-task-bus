@@ -43,9 +43,10 @@ pub fn busy(s: &Snapshot, agent_id: Id) -> bool {
 /// 经手人：这个任务的子树眼下归谁管。
 ///
 /// 根任务从自己往上找，子任务从父任务往上找——任务派出去就归领的人干，
-/// 但它归上面的持有者管，父任务换人时整棵子树跟着走；第一个被持有的任务，
-/// 它的持有者就是经手人；一路没人持有就是创建者；都没有就是操作者。
-/// 找到的 Agent 已经不在，也当操作者。
+/// 但它归上面的持有者管，父任务换人时整棵子树跟着走；第一个被持有的任务
+/// （链上的判定见 [`chain_held`]：重派过的排队任务在派发时就把子树交出去，
+/// 首派仍等领取），它的持有者就是经手人；一路没人持有就是创建者；
+/// 都没有就是操作者。找到的 Agent 已经不在，也当操作者。
 pub fn manager_of(s: &Snapshot, task_id: Id) -> Caller {
     let task = s.tasks.get(&task_id);
     let start = task.and_then(|t| t.parent_id).unwrap_or(task_id);
@@ -71,7 +72,9 @@ pub fn superior_of(s: &Snapshot, task_id: Id) -> Caller {
 /// 3. 它创建的每条任务，只这条本身；
 /// 4. 它经手——是经手人或持有者——的每条任务，连同整棵子树
 ///    （沿 `parent_id` 展开，走过的编号记下来，遇到环就停）；
-/// 5. 持有或创建了上述任务的 Agent，以及在这些任务的子树里建出来的 Agent。
+/// 5. 持有上述任务的 Agent，以及在这些任务的子树里建出来的 Agent
+///    （2026-12-11 裁定：前半去掉「创建了」——创建者只看得到自己建的那
+///    一条，视线向下；创建者看执行者靠「持有」半边）。
 pub fn visible(s: &Snapshot, viewer: Caller, target: Target) -> bool {
     let Caller(me) = viewer;
     let Some(me) = me else {
@@ -100,12 +103,26 @@ pub fn visible(s: &Snapshot, viewer: Caller, target: Target) -> bool {
 }
 
 /// 「被持有」：派给了人，而且还在进行中或阻塞。
+/// `held_task`/`busy` 和送达节奏用的就是它，判定从严。
 fn is_held(t: &Task) -> bool {
     t.assignee_id.is_some() && matches!(t.state, TaskState::Running | TaskState::Blocked)
 }
 
-/// 从 `start` 沿 `parent_id` 往上找第一个被持有的任务，返回它的持有者；
-/// 走过的编号记下来，遇到环就停。
+/// 经手人、上级链上的「被持有」（2026-12-11 裁定）：在 [`is_held`] 之上，
+/// 重派过的排队任务也算——派给了人、`queued`、`attempt > 1`。重派等于把
+/// 整棵子树交出去，新的持有者接着等（设计第 6 节）；首派（attempt 1）
+/// 仍是领取时交。
+fn chain_held(t: &Task) -> bool {
+    t.assignee_id.is_some()
+        && match t.state {
+            TaskState::Running | TaskState::Blocked => true,
+            TaskState::Queued => t.attempt > 1,
+            _ => false,
+        }
+}
+
+/// 从 `start` 沿 `parent_id` 往上找第一个被持有的任务，返回它的持有者
+/// （链上的「被持有」见 [`chain_held`]）；走过的编号记下来，遇到环就停。
 fn held_holder_upward(s: &Snapshot, start: Id) -> Option<Id> {
     let mut seen = Vec::new();
     let mut cur = Some(start);
@@ -115,7 +132,7 @@ fn held_holder_upward(s: &Snapshot, start: Id) -> Option<Id> {
         }
         seen.push(id);
         let Some(t) = s.tasks.get(&id) else { break };
-        if is_held(t) {
+        if chain_held(t) {
             return t.assignee_id;
         }
         cur = t.parent_id;
@@ -172,11 +189,12 @@ fn visible_agent(s: &Snapshot, me: Id, id: Id, created: &[Id], roots: &[Id]) -> 
     if a.owner_id == Some(me) {
         return true; // 第 2 条：它创建的每个 Agent
     }
-    // 第 5 条：持有或创建了上述任务的 Agent……
+    // 第 5 条：持有上述任务的 Agent（2026-12-11 裁定去掉「创建了」半边，
+    // 创建的那半边只留给第 2 条的 Agent 归属）……
     let in_scope = |t: &Task| created.contains(&t.id) || in_any_subtree(s, roots, t.id);
     if s.tasks
         .values()
-        .any(|t| in_scope(t) && (t.assignee_id == Some(id) || t.owner_id == Some(id)))
+        .any(|t| in_scope(t) && t.assignee_id == Some(id))
     {
         return true;
     }
@@ -298,5 +316,48 @@ mod tests {
         a.state = AgentState::Gone;
         s.agents.insert(1, a);
         assert!(live_agent_by_mapping(&s, "fake", "t1").is_none());
+    }
+
+    #[test]
+    fn a_redispatched_parent_hands_its_subtree_over_at_dispatch() {
+        let mut s = fixture();
+        // j5 丢了以后重派给新的执行者 r9：重派把它记成排队中、第 2 次尝试。
+        s.tasks.get_mut(&5).unwrap().state = TaskState::Queued;
+        s.tasks.get_mut(&5).unwrap().assignee_id = Some(9);
+        s.tasks.get_mut(&5).unwrap().attempt = 2;
+        s.agents
+            .insert(9, agent(9, AgentOrigin::Created, Some(1), None));
+        assert_eq!(
+            manager_of(&s, 5),
+            Caller(Some(9)),
+            "重派在派发时就交出去，不用等领取"
+        );
+        assert_eq!(manager_of(&s, 6), Caller(Some(9)), "子树跟着新持有者走");
+        assert!(visible(&s, Caller(Some(9)), Target::Task(6)));
+        assert!(
+            !visible(&s, Caller(Some(1)), Target::Task(6)),
+            "原来的主控只剩它自己建的那条"
+        );
+        // 首派的排队任务不交：attempt 1 的 queued 仍归创建者管。
+        s.tasks
+            .insert(7, task(7, None, Some(1), Some(3), TaskState::Queued));
+        assert_eq!(manager_of(&s, 7), Caller(Some(1)));
+    }
+
+    #[test]
+    fn a_holder_sees_the_workers_its_scope_but_not_their_creator() {
+        let s = fixture();
+        assert!(
+            visible(&s, Caller(Some(2)), Target::Agent(3)),
+            "建了 j6 的 r2 看得到干 j6 的 r3——第 5 条前半的持有半边保留"
+        );
+        assert!(
+            !visible(&s, Caller(Some(2)), Target::Agent(1)),
+            "看不到把任务交给它的创建者（2026-12-11 裁定：前半去掉「创建了」）"
+        );
+        assert!(
+            visible(&s, Caller(Some(1)), Target::Agent(2)),
+            "第 2 条不动：创建的 Agent 仍然看得到"
+        );
     }
 }

@@ -278,6 +278,54 @@ pub fn master_and_worker(s: &mut Session, mode: &str) -> (String, String) {
     (id, runtime_id)
 }
 
+/// `master_and_worker` 再往下走一层：`t1` 建 Agent `r2`，建父任务 `j1`
+/// 派给 `r2`；`r2` 认领之后，在 `j1` 下面建子任务 `j2`，再建一个 Agent
+/// `r3`，把 `j2` 派给 `r3`。返回 `(r2, r3)`；之后 `s` 的身份是 `t2`，
+/// 也就是 `r2`。名单里有 `t1`、`t2`、`t3`。
+pub fn split_family(s: &mut Session) -> (String, String) {
+    s.config("ok");
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let agent = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    let id = agent["id"]
+        .as_str()
+        .expect("agent create 回了编号")
+        .to_owned();
+    let runtime_id = agent["runtime_id"]
+        .as_str()
+        .expect("agent create 回了运行时 ID")
+        .to_owned();
+    let j1 = s.json(&[
+        "task",
+        "add",
+        "父任务",
+        "--summary",
+        "交给下级的一棵子树",
+        "--to",
+        &id,
+    ])["id"]
+        .as_str()
+        .expect("task add 回了编号")
+        .to_owned();
+    s.as_terminal(Some(&runtime_id));
+    s.json(&["task", "next"]);
+    s.json(&[
+        "task",
+        "add",
+        "子任务",
+        "--summary",
+        "下级再往下拆的活",
+        "--under",
+        &j1,
+    ]);
+    let underling = s.json(&["agent", "create", "echo", "--cwd", "/repo"])["id"]
+        .as_str()
+        .expect("agent create 回了编号")
+        .to_owned();
+    s.json(&["task", "dispatch", "j2", "--to", &underling]);
+    (id, underling)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         // 让常驻进程收摊（不成功也不管），等套接字消失再删目录，最多等 5 秒。

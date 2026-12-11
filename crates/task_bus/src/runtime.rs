@@ -280,11 +280,13 @@ impl Core {
         Ok(kinds)
     }
 
-    /// 停掉一个 Agent：先让插件停，再把账记成 `gone`。插件那边的错误
-    /// 原样回，账不动；停了之后名下的任务原样留着（设计第 6 节）。
+    /// 停掉一个 Agent：先让插件停。实例从此没了，账照「实例没了」记
+    /// （[`flow::instance_gone`]）：它标成 `gone`，持有的进行中、阻塞任务
+    /// 全部转 `lost`，它创建的任务和 Agent 原样留着，不做级联（设计第 6 节）。
+    /// 插件那边的错误原样回，账不动。
     pub async fn agent_stop(&self, by: Caller, id: Id) -> Result<AgentView, Error> {
         let s = self.store.snapshot().await?;
-        let mut agent = s
+        let agent = s
             .agents
             .get(&id)
             .ok_or_else(|| Error::NotFound(agent_addr(id)))?
@@ -305,11 +307,14 @@ impl Core {
         })
         .map_err(|error| Error::Io(format!("stop 的参数编不出来：{error}")))?;
         self.plugins.call(&agent.runtime, "stop", params).await?;
-        agent.state = AgentState::Gone;
-        agent.gone_reason = Some("手动停止".to_owned());
-        agent.update_time = now_ms();
-        self.store.apply(&[Change::Agent(agent.clone())]).await?;
+        let changes = flow::instance_gone(&s, id, "手动停止", now_ms());
+        self.store.apply(&changes).await?;
         let s = self.store.snapshot().await?;
+        let agent = s
+            .agents
+            .get(&id)
+            .ok_or_else(|| Error::NotFound(agent_addr(id)))?
+            .clone();
         Ok(crate::view::agent(&agent, &s))
     }
 

@@ -768,3 +768,90 @@ fn an_instance_that_is_gone_loses_its_task() {
         "重派是新的一次尝试"
     );
 }
+
+#[test]
+fn a_holder_splits_its_task_and_each_agent_sees_only_its_own_layer() {
+    let mut s = Session::new();
+    split_family(&mut s);
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"]).as_array().unwrap().len(),
+        2,
+        "r2 看得到自己建的 r3"
+    );
+    assert_eq!(
+        s.json(&["task", "ls", "--json"]).as_array().unwrap().len(),
+        2,
+        "r2 看得到整棵子树：j1 和 j2"
+    );
+    s.as_terminal(Some("t1"));
+    let mine = s.json(&["task", "ls", "--json"]);
+    assert_eq!(
+        mine.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["j1"],
+        "主控只看得到自己那一层"
+    );
+    assert_eq!(s.err(&["task", "get", "j2"]).1["kind"], "not_found");
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"]).as_array().unwrap().len(),
+        2,
+        "主控看不到 r3"
+    );
+}
+
+#[test]
+fn rehanding_a_parent_hands_over_its_whole_subtree() {
+    let mut s = Session::new();
+    let (r2, r3) = split_family(&mut s);
+    s.as_terminal(Some("t1"));
+    s.json(&["agent", "stop", &r2]);
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "lost");
+    assert_eq!(
+        s.json_as(None, &["task", "get", "j2"])["state"],
+        "queued",
+        "下级的任务不动"
+    );
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\nt4\n").unwrap();
+    let r4 = s.json(&["agent", "create", "echo", "--cwd", "/repo"])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        s.json(&["task", "dispatch", "j1", "--to", &r4])["attempt"],
+        2
+    );
+    assert_eq!(
+        s.json(&["task", "ls", "--json"]).as_array().unwrap().len(),
+        1,
+        "主控还是只看得到 j1"
+    );
+    let mine = s.json_as(Some("t4"), &["task", "ls", "--json"]);
+    assert_eq!(
+        mine.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["j1", "j2"]
+    );
+    assert!(
+        s.json_as(Some("t4"), &["agent", "ls", "--json"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == r3),
+        "接手的人看得到子树里的 Agent"
+    );
+    assert!(
+        s.json_as(Some("t4"), &["task", "note", "j2", "接着做"])
+            .is_object(),
+        "也管得了"
+    );
+    assert_eq!(
+        s.err_as(Some("t4"), &["task", "get", "j9"]).1["kind"],
+        "not_found"
+    );
+}

@@ -11,6 +11,25 @@ use crate::client;
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 
+pub mod output;
+
+use output::Out;
+
+/// 给 Agent 的手册，`--skill` 打印；`COMMANDS` 里每有一条，手册就有一段。
+const SKILL: &str = include_str!("SKILL.md");
+
+/// 命令到它调用的方法；方法必须在 [`api::METHOD_NAMES`] 里，手册按这份清单逐条写。
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("server status", "server.status"),
+    ("server stop", "server.stop"),
+    ("schema", "rpc.discover"),
+];
+
+/// `COMMANDS` 里的命令名，手册的检查用。
+pub fn command_names() -> Vec<String> {
+    COMMANDS.iter().map(|(cmd, _)| (*cmd).to_owned()).collect()
+}
+
 /// 多 Agent 任务总线的命令行入口。
 #[derive(Debug, Parser)]
 #[command(name = "bus", version, about = "多 Agent 任务总线")]
@@ -18,6 +37,10 @@ pub struct Cli {
     /// 成功时输出 JSON，而不是给人看的一行文字。
     #[arg(long, global = true)]
     json: bool,
+
+    /// 打印给 Agent 看的手册就退出，不起任何进程。
+    #[arg(long, global = true)]
+    skill: bool,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -47,7 +70,14 @@ enum ServerAction {
 
 /// `bus` 的入口，返回进程退出码。
 pub fn main() -> i32 {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return usage_exit(error),
+    };
+    if cli.skill {
+        print!("{SKILL}");
+        return 0;
+    }
     let Some(cmd) = cli.cmd else {
         let _ = Cli::command().print_help();
         return 0;
@@ -62,10 +92,8 @@ pub fn main() -> i32 {
         },
         Cmd::Schema => {
             let doc = api::openrpc();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&doc).expect("文档编不出来")
-            );
+            let human = serde_json::to_string_pretty(&doc).expect("文档编不出来");
+            output::print(&Out { json: doc, human }, cli.json);
             0
         }
         Cmd::Server {
@@ -77,6 +105,26 @@ pub fn main() -> i32 {
     }
 }
 
+/// clap 认不出来的用法按 `usage` 报错——信封和别的错误一个形状，退出码 2；
+/// 帮助和版本不是错，照旧给人看、退出 0。
+fn usage_exit(error: clap::Error) -> i32 {
+    use clap::error::ErrorKind;
+    match error.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+            print!("{}", error.render());
+            0
+        }
+        _ => output::fail(
+            &RpcError::new(
+                "usage",
+                error.render().to_string().trim(),
+                "跑 `bus --help` 看用法",
+            ),
+            false,
+        ),
+    }
+}
+
 /// `server status`：没有常驻进程就拉起一个，再问状态。
 fn run_status(json_output: bool) -> i32 {
     let Some(paths) = paths_or_report() else {
@@ -84,14 +132,17 @@ fn run_status(json_output: bool) -> i32 {
     };
     match client::call(&paths, "server.status", json!({})) {
         Ok(result) => {
-            if json_output {
-                println!("{}", to_json_line(&result));
-            } else {
-                println!("{}", status_line(&result));
-            }
+            let human = status_line(&result);
+            output::print(
+                &Out {
+                    json: result,
+                    human,
+                },
+                json_output,
+            );
             0
         }
-        Err(error) => report_error(&error),
+        Err(error) => output::fail(&error, json_output),
     }
 }
 
@@ -102,16 +153,21 @@ fn run_stop(json_output: bool) -> i32 {
     };
     match client::stop(&paths) {
         Ok(result) => {
-            if json_output {
-                println!("{}", to_json_line(&result));
-            } else if result["stopped"] == true {
-                println!("常驻进程已退出");
+            let human = if result["stopped"] == true {
+                "常驻进程已退出"
             } else {
-                println!("没有在跑的常驻进程");
-            }
+                "没有在跑的常驻进程"
+            };
+            output::print(
+                &Out {
+                    json: result,
+                    human: human.to_owned(),
+                },
+                json_output,
+            );
             0
         }
-        Err(error) => report_error(&error),
+        Err(error) => output::fail(&error, json_output),
     }
 }
 
@@ -120,7 +176,7 @@ fn paths_or_report() -> Option<Paths> {
     match Paths::from_env() {
         Ok(paths) => Some(paths),
         Err(error) => {
-            report_error(&error.rpc());
+            output::fail(&error.rpc(), false);
             None
         }
     }
@@ -152,20 +208,6 @@ fn status_line(result: &Value) -> String {
     )
 }
 
-/// 紧凑的单行 JSON；编不出来就兜底成 `null`。
-fn to_json_line(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "null".into())
-}
-
-/// 出错永远走 stderr 的 JSON 信封，退出码由 kind 决定。
-fn report_error(error: &RpcError) -> i32 {
-    eprintln!(
-        "{}",
-        json!({"error": {"kind": error.kind, "message": error.message, "hint": error.hint}})
-    );
-    error.exit_code()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +224,27 @@ mod tests {
     fn serve_is_hidden_but_parseable() {
         let cli = Cli::try_parse_from(["bus", "serve"]).unwrap();
         assert!(matches!(cli.cmd, Some(Cmd::Serve)));
+    }
+
+    #[test]
+    fn every_command_calls_a_method_that_exists() {
+        for (cmd, method) in COMMANDS {
+            assert!(
+                api::METHOD_NAMES.contains(method),
+                "{cmd} 调用的 {method} 不存在"
+            );
+        }
+    }
+
+    #[test]
+    fn the_manual_names_every_command() {
+        let skill = include_str!("SKILL.md");
+        for name in command_names() {
+            assert!(
+                skill.contains(&format!("bus {name}")),
+                "手册里没有 bus {name}"
+            );
+        }
     }
 
     #[test]

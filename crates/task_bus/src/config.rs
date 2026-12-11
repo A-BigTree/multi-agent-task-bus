@@ -34,7 +34,32 @@ pub struct PluginConfig {
 impl PluginConfig {
     /// 交给插件的设置：`rest` 转成 JSON；`command` 是总线自己读的，不在这里。
     pub fn settings_json(&self) -> Value {
-        serde_json::to_value(&self.rest).expect("toml 值转 JSON 不会失败")
+        Value::Object(
+            self.rest
+                .iter()
+                .map(|(key, value)| (key.clone(), to_json(value)))
+                .collect(),
+        )
+    }
+}
+
+/// toml 值转成 JSON 值。datetime 没有对应的 JSON 形态，转成它原来的字符串，
+/// 键留着不丢——插件可能还认识这个值。
+fn to_json(value: &toml::Value) -> Value {
+    match value {
+        toml::Value::String(text) => Value::String(text.clone()),
+        toml::Value::Integer(number) => Value::Number((*number).into()),
+        toml::Value::Float(number) => {
+            serde_json::Number::from_f64(*number).map_or(Value::Null, Value::Number)
+        }
+        toml::Value::Boolean(flag) => Value::Bool(*flag),
+        toml::Value::Datetime(datetime) => Value::String(datetime.to_string()),
+        toml::Value::Array(items) => Value::Array(items.iter().map(to_json).collect()),
+        toml::Value::Table(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), to_json(item)))
+                .collect(),
+        ),
     }
 }
 
@@ -126,6 +151,18 @@ command = ["mf"]
         assert!(
             p.settings_json().get("command").is_none(),
             "command 是总线自己读的，不交给插件"
+        );
+    }
+
+    #[test]
+    fn a_datetime_in_plugin_settings_stays_a_string() {
+        let c =
+            Config::load_text("[plugin.fake]\ncommand = [\"x\"]\nwhen = 2026-12-11T00:00:00Z\n")
+                .unwrap();
+        let p = &c.plugin["fake"];
+        assert_eq!(
+            p.settings_json()["when"],
+            serde_json::json!("2026-12-11T00:00:00Z")
         );
     }
 

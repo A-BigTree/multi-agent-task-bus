@@ -2,11 +2,13 @@
 //!
 //! 不带 `--fake-plugin <模式>` 就立刻退出 0。带上模式就按插件协议说话：
 //! stdin 一行一个请求，stdout 一行一个回复；状态都放在环境变量
-//! `FAKE_PLUGIN_DIR` 指的目录里。模式有三种：
+//! `FAKE_PLUGIN_DIR` 指的目录里。模式有五种：
 //!
 //! - `ok`：规规矩矩的插件。
 //! - `bad-version`：握手回协议 99，握手过不去。
 //! - `fail-start`：`start` 一律回 `spawn_failed`。
+//! - `blocked`：`deliver` 一律回 `blocked`（Agent 在等人点权限）。
+//! - `swallow`：`deliver` 回成功，但什么都不记。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -23,10 +25,10 @@ fn main() {
         std::process::exit(0);
     };
     match mode.as_str() {
-        "ok" | "bad-version" | "fail-start" => serve(&mode),
+        "ok" | "bad-version" | "fail-start" | "blocked" | "swallow" => serve(&mode),
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start、blocked、swallow"
             );
             std::process::exit(2);
         }
@@ -87,7 +89,16 @@ fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
             }
         }
         "deliver" => {
-            deliver(params);
+            if mode == "blocked" {
+                return Err(json!({
+                    "kind": "blocked",
+                    "message": "Agent 在等人点权限",
+                    "hint": "看那个终端",
+                }));
+            }
+            if mode != "swallow" {
+                deliver(params);
+            }
             Ok(json!({}))
         }
         "stop" => {

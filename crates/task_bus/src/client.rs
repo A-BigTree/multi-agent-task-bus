@@ -204,8 +204,10 @@ fn start_daemon(paths: &Paths) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// 找能 `serve` 的程序：生产里客户端就在 bus 进程里，直接用自己；测试里跑的是
-/// 测试二进制，就在同目录里找编出来的 `bus`（cargo 编进 `deps/`，名字带哈希）。
+/// 找能 `serve` 的程序：生产里客户端就在 bus 进程里，直接用自己；测试里跑的
+/// 是测试二进制，cargo 把真的 `bus` 摆在上层的 `target/debug/bus`（`deps/`
+/// 里的 `bus-<哈希>` 可能是 `cargo test` 给 `main.rs` 编出来的测试壳，起不了
+/// 常驻进程），先找它；找不到再在同目录里找编出来的 `bus`（名字带哈希）兜底。
 fn daemon_program() -> Result<PathBuf, RpcError> {
     let exe = std::env::current_exe()
         .map_err(|error| RpcError::internal(format!("拿不到当前可执行文件：{error}")))?;
@@ -215,6 +217,12 @@ fn daemon_program() -> Result<PathBuf, RpcError> {
     let dir = exe
         .parent()
         .ok_or_else(|| RpcError::internal("可执行文件没有父目录"))?;
+    if let Some(parent) = dir.parent() {
+        let canonical = parent.join("bus");
+        if canonical.is_file() {
+            return Ok(canonical);
+        }
+    }
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
     let entries = std::fs::read_dir(dir)
         .map_err(|error| RpcError::internal(format!("读不了目录 {}：{error}", dir.display())))?;

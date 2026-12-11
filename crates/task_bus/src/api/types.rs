@@ -135,3 +135,88 @@ pub struct AgentClaimParams {
     #[command(flatten)]
     pub caller: CallerEnv,
 }
+
+/// `task.add` 的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskAddParams {
+    /// 一句话标题。
+    pub title: String,
+    /// 给 Agent 看的简述。
+    #[arg(long)]
+    pub summary: String,
+    /// 全文从哪个文件读，`-` 是标准输入。命令行把它读好了放进
+    /// `description` 送上，线上和 schema 里都不带。
+    #[arg(long = "description-file")]
+    #[schemars(skip)]
+    pub description_file: Option<String>,
+    /// 建在哪个任务之下，`j1` 这样的地址。
+    #[arg(long)]
+    pub under: Option<String>,
+    /// 要先完成的前置任务，可以给多条。
+    #[arg(long = "after")]
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// 建好就派给这个 Agent，`r2` 这样的地址。
+    #[arg(long)]
+    pub to: Option<String>,
+    /// 任务的全文。命令行从 `--description-file` 读进来送上；
+    /// 直接调方法的把文字放这里。
+    #[arg(skip)]
+    pub description: Option<String>,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.dispatch` 的参数：`id` 是 `j1`、`to` 是 `r2` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskDispatchParams {
+    /// 要派的任务，`j1` 这样的地址。
+    pub id: String,
+    /// 派给哪个 Agent，`r2` 这样的地址。
+    #[arg(long)]
+    pub to: String,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.cancel` 的参数：`id` 是 `j1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskCancelParams {
+    /// 要取消的任务，`j1` 这样的地址。
+    pub id: String,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.list` 的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskListParams {
+    /// 只列这个任务的子树，`j1` 这样的地址。
+    #[arg(long)]
+    pub under: Option<String>,
+    /// 连已经结束的也列上。
+    #[arg(long)]
+    pub all: bool,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `task.get` 的参数：`id` 是 `j1` 这样的地址。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct TaskGetParams {
+    /// 要看的任务，`j1` 这样的地址。
+    pub id: String,
+    /// 连全文一起给。
+    #[arg(long)]
+    pub description: bool,
+    /// 连状态流转记录一起给。
+    #[arg(long)]
+    pub events: bool,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}

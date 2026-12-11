@@ -5,9 +5,13 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
+use std::io::Read as _;
 
 use crate::api;
-use crate::api::types::AgentCreateParams;
+use crate::api::types::{
+    AgentCreateParams, TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams,
+    TaskListParams,
+};
 use crate::client;
 use crate::paths::Paths;
 use crate::rpc::RpcError;
@@ -26,6 +30,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("agent kinds", "agent.kinds"),
     ("agent stop", "agent.stop"),
     ("agent claim", "agent.claim"),
+    ("task add", "task.add"),
+    ("task dispatch", "task.dispatch"),
+    ("task cancel", "task.cancel"),
+    ("task ls", "task.list"),
+    ("task get", "task.get"),
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("schema", "rpc.discover"),
@@ -58,6 +67,11 @@ enum Cmd {
     Agent {
         #[command(subcommand)]
         action: AgentAction,
+    },
+    /// 管任务：建、派、取消、列、看详情。
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
     },
     /// 看常驻进程：status 会随手把它拉起来，stop 不会。
     Server {
@@ -102,6 +116,35 @@ enum ServerAction {
     Stop,
 }
 
+#[derive(Debug, Subcommand)]
+enum TaskAction {
+    /// 建一条任务；带 `--to` 的建好就派。
+    Add {
+        #[command(flatten)]
+        params: TaskAddParams,
+    },
+    /// 把任务派给一个 Agent，通知送过去。
+    Dispatch {
+        #[command(flatten)]
+        params: TaskDispatchParams,
+    },
+    /// 取消一条还没被领取的任务，没结束的后代一起取消。
+    Cancel {
+        #[command(flatten)]
+        params: TaskCancelParams,
+    },
+    /// 列出自己范围里的任务；操作者看整本账。
+    Ls {
+        #[command(flatten)]
+        params: TaskListParams,
+    },
+    /// 看一条任务的详情。
+    Get {
+        #[command(flatten)]
+        params: TaskGetParams,
+    },
+}
+
 /// `bus` 的入口，返回进程退出码。
 pub fn main() -> i32 {
     let cli = match Cli::try_parse() {
@@ -125,6 +168,7 @@ pub fn main() -> i32 {
             }
         },
         Cmd::Agent { action } => run_agent(action, cli.json),
+        Cmd::Task { action } => run_task(action, cli.json),
         Cmd::Schema => {
             let doc = api::openrpc();
             let human = serde_json::to_string_pretty(&doc).expect("文档编不出来");
@@ -239,6 +283,118 @@ fn run_agent(action: AgentAction, json_output: bool) -> i32 {
             0
         }
         Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `task` 组命令：都先握手（客户端会把身份变量带上），再调对应的方法。
+/// `--description-file` 在这边读成文字，放进 `description` 送上。
+fn run_task(action: TaskAction, json_output: bool) -> i32 {
+    let Some(paths) = paths_or_report() else {
+        return 1;
+    };
+    let (method, params): (&str, Value) = match action {
+        TaskAction::Add { params: p } => {
+            let description = match &p.description_file {
+                Some(file) => match read_text(file) {
+                    Ok(text) => Some(text),
+                    Err(error) => return output::fail(&error, json_output),
+                },
+                None => None,
+            };
+            (
+                "task.add",
+                json!({
+                    "title": p.title,
+                    "summary": p.summary,
+                    "description": description,
+                    "under": p.under,
+                    "after": p.after,
+                    "to": p.to,
+                }),
+            )
+        }
+        TaskAction::Dispatch { params: p } => ("task.dispatch", json!({ "id": p.id, "to": p.to })),
+        TaskAction::Cancel { params: p } => ("task.cancel", json!({ "id": p.id })),
+        TaskAction::Ls { params: p } => ("task.list", json!({ "under": p.under, "all": p.all })),
+        TaskAction::Get { params: p } => (
+            "task.get",
+            json!({ "id": p.id, "description": p.description, "events": p.events }),
+        ),
+    };
+    match client::call(&paths, method, params) {
+        Ok(result) => {
+            let human = task_line(method, &result);
+            output::print(
+                &Out {
+                    json: result,
+                    human,
+                },
+                json_output,
+            );
+            0
+        }
+        Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// 全文从文件或 stdin（`-`）读进来。
+fn read_text(file: &str) -> Result<String, RpcError> {
+    if file == "-" {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| {
+                RpcError::new("invalid_params", format!("读不了标准输入：{error}"), "")
+            })?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(file)
+        .map_err(|error| RpcError::new("invalid_params", format!("读不了 {file}：{error}"), ""))
+}
+
+/// `task` 命令成功结果的一行文字。
+fn task_line(method: &str, result: &Value) -> String {
+    match method {
+        "task.add" | "task.dispatch" | "task.cancel" | "task.get" => format!(
+            "{} {}：{}",
+            result["id"].as_str().unwrap_or("?"),
+            task_state_label(result["state"].as_str().unwrap_or("")),
+            result["title"].as_str().unwrap_or(""),
+        ),
+        "task.list" => {
+            let list = result.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                return "没有任务".to_owned();
+            }
+            list.iter()
+                .map(|t| {
+                    format!(
+                        "{} {}（{}）",
+                        t["id"].as_str().unwrap_or("?"),
+                        t["title"].as_str().unwrap_or(""),
+                        task_state_label(t["state"].as_str().unwrap_or("")),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("、")
+        }
+        _ => String::new(),
+    }
+}
+
+/// JSON 里 snake_case 的任务状态换成给人看的词。
+fn task_state_label(state: &str) -> &'static str {
+    match state {
+        "waiting" => "待前置",
+        "ready" => "可派",
+        "queued" => "排队中",
+        "running" => "进行中",
+        "blocked" => "阻塞",
+        "done" => "完成",
+        "failed" => "失败",
+        "lost" => "丢失",
+        "cancelled" => "已取消",
+        _ => "?",
     }
 }
 

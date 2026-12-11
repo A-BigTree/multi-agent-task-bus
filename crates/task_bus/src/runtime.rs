@@ -4,27 +4,45 @@
 pub mod flow;
 pub mod rules;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use crate::api::types::AgentCreateParams;
+use crate::api::types::{AgentCreateParams, TaskAddParams};
 use crate::config::Config;
-use crate::model::{Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, agent_addr, now_ms};
+use crate::model::{
+    Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, TaskState, agent_addr, now_ms,
+    parse_agent_addr, parse_task_addr, task_addr,
+};
+use crate::notice;
 use crate::paths::Paths;
 use crate::plugin::{Host, PluginState};
-use crate::plugin_proto::{IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams};
+use crate::plugin_proto::{
+    DeliverParams, IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams,
+};
 use crate::runtime::rules::Target;
-use crate::store::{AgentDraft, Change, Snapshot, Store};
-use crate::view::{AgentView, KindView};
+use crate::store::{AgentDraft, Change, Snapshot, Store, TaskDraft};
+use crate::view::{AgentView, KindView, TaskDetailView, TaskView};
 
 /// 常驻进程的核心：账本、配置、插件宿主都在手上。
+///
+/// 对账本的「读快照、算变更、写回去」整段拿住 [`Core::write_lock`]；
+/// 通知的送达登记在 [`Core::delivering`]，一个实例同时最多一条在途；
+/// 账本有变化就 [`Core::wake`] 叫一声等它的人。
 pub struct Core {
     pub store: Store,
     pub paths: Paths,
     pub config: Config,
     pub plugins: Host,
     pub started: Instant,
+    /// 写锁：命令和 pump 的判定加记账都要拿住它。
+    write_lock: tokio::sync::Mutex<()>,
+    /// 账本有变化时叫醒等它的人。
+    pub wake: tokio::sync::Notify,
+    /// 正在送通知的实例：一个实例同时最多一条在途。
+    delivering: std::sync::Mutex<BTreeSet<Id>>,
+    /// 自己的弱引用，[`Core::pump`] 用它把送通知的循环挂到 `Arc` 上。
+    self_ref: Weak<Core>,
 }
 
 /// 认领的一个候选：哪个插件认的，插件报了什么，或者账本对上的编号。
@@ -45,12 +63,16 @@ impl Core {
             .map_err(|error| Error::Store(format!("打不开账本：{error}")))?;
         let (plugins, incoming) = Host::start(config, &paths.root, &paths.logs);
         drop(incoming);
-        Ok(Arc::new(Core {
+        Ok(Arc::new_cyclic(|self_ref| Core {
             store,
             paths: paths.clone(),
             config: config.clone(),
             plugins,
             started: Instant::now(),
+            write_lock: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
+            delivering: std::sync::Mutex::new(BTreeSet::new()),
+            self_ref: self_ref.clone(),
         }))
     }
 
@@ -351,6 +373,265 @@ impl Core {
         Ok(crate::view::agent(&target, &s))
     }
 
+    /// 建任务（设计第 8 节）：三段文字都查上限；`--under` 的父任务要存在、
+    /// 在范围内、调用方是它的经手人，结束了就回 `not_dispatchable`；
+    /// `--after` 每一条都要存在、在范围内。状态看前置齐不齐，先提交账本，
+    /// `owner` 是调用方；带 `to` 就接着派出去；最后把父任务结算一遍，
+    /// 容器被新子任务推动。
+    pub async fn task_add(&self, by: Caller, p: &TaskAddParams) -> Result<TaskView, Error> {
+        flow::check_len("标题", &p.title, flow::TITLE_MAX)?;
+        flow::check_len("简述", &p.summary, flow::SUMMARY_MAX)?;
+        if let Some(text) = &p.description {
+            flow::check_len("全文", text, flow::TEXT_MAX)?;
+        }
+        let (id, parent) = {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let parent = match &p.under {
+                Some(addr) => {
+                    let id = parse_task_addr(addr)?;
+                    s.tasks
+                        .get(&id)
+                        .filter(|_| rules::visible(&s, by.clone(), Target::Task(id)))
+                        .ok_or_else(|| Error::NotFound(addr.clone()))?;
+                    if rules::manager_of(&s, id) != by {
+                        return Err(Error::NotFound(addr.clone()));
+                    }
+                    if s.tasks[&id].state.is_end() {
+                        return Err(conflict(
+                            "not_dispatchable",
+                            format!("{} 已经结束，不能在它下面建任务", task_addr(id)),
+                            "",
+                        ));
+                    }
+                    Some(id)
+                }
+                None => None,
+            };
+            let mut after = Vec::new();
+            for addr in &p.after {
+                let id = parse_task_addr(addr)?;
+                if !s.tasks.contains_key(&id) || !rules::visible(&s, by.clone(), Target::Task(id)) {
+                    return Err(Error::NotFound(addr.clone()));
+                }
+                after.push(id);
+            }
+            let draft = TaskDraft {
+                title: p.title.clone(),
+                summary: p.summary.clone(),
+                description: p.description.clone(),
+                parent_id: parent,
+                owner_id: by.0,
+                state: flow::initial_state(&s, &after),
+                after_ids: after,
+                ..TaskDraft::default()
+            };
+            let task = self.store.insert_task(&draft).await?;
+            (task.id, parent)
+        };
+        let view = match &p.to {
+            Some(addr) => {
+                let to = parse_agent_addr(addr)?;
+                self.task_dispatch(by, id, to).await?
+            }
+            None => {
+                let s = self.store.snapshot().await?;
+                let t = s
+                    .tasks
+                    .get(&id)
+                    .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+                crate::view::task(t)
+            }
+        };
+        if let Some(parent) = parent {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let changes = flow::settle(&s, &[parent], now_ms());
+            if !changes.is_empty() {
+                self.store.apply(&changes).await?;
+            }
+        }
+        Ok(view)
+    }
+
+    /// 派任务：[`flow::dispatch`] 算变更，提交账本，叫醒等待者，然后让
+    /// [`Core::pump`] 在后台把通知送过去；命令不等它。
+    pub async fn task_dispatch(&self, by: Caller, id: Id, to: Id) -> Result<TaskView, Error> {
+        let view = {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let changes = flow::dispatch(&s, id, to, by, now_ms())?;
+            self.store.apply(&changes).await?;
+            let s = self.store.snapshot().await?;
+            let t = s
+                .tasks
+                .get(&id)
+                .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+            crate::view::task(t)
+        };
+        self.wake.notify_waiters();
+        self.pump(to);
+        Ok(view)
+    }
+
+    /// 取消任务：[`flow::cancel`] 算变更（级联到没结束的后代），提交账本。
+    pub async fn task_cancel(&self, by: Caller, id: Id) -> Result<TaskView, Error> {
+        let _write = self.write_lock.lock().await;
+        let s = self.store.snapshot().await?;
+        let changes = flow::cancel(&s, id, by, now_ms())?;
+        self.store.apply(&changes).await?;
+        let s = self.store.snapshot().await?;
+        let t = s
+            .tasks
+            .get(&id)
+            .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+        Ok(crate::view::task(t))
+    }
+
+    /// 列任务：调用方范围内的，编号升序；默认只列没结束的，
+    /// `under` 是一棵子树（子树根本身也在内）。
+    pub async fn task_list(
+        &self,
+        by: Caller,
+        under: Option<Id>,
+        all: bool,
+    ) -> Result<Vec<TaskView>, Error> {
+        let s = self.store.snapshot().await?;
+        if let Some(root) = under {
+            s.tasks
+                .get(&root)
+                .filter(|_| rules::visible(&s, by.clone(), Target::Task(root)))
+                .ok_or_else(|| Error::NotFound(task_addr(root)))?;
+        }
+        Ok(s.tasks
+            .values()
+            .filter(|t| all || !t.state.is_end())
+            .filter(|t| under.is_none_or(|root| in_subtree(&s, root, t.id)))
+            .filter(|t| rules::visible(&s, by.clone(), Target::Task(t.id)))
+            .map(crate::view::task)
+            .collect())
+    }
+
+    /// 看一条任务的详情；范围外的当不存在。全文和流转记录按调用方要的给。
+    pub async fn task_get(
+        &self,
+        by: Caller,
+        id: Id,
+        with_description: bool,
+        with_events: bool,
+    ) -> Result<TaskDetailView, Error> {
+        let s = self.store.snapshot().await?;
+        let t = s
+            .tasks
+            .get(&id)
+            .filter(|_| rules::visible(&s, by.clone(), Target::Task(id)))
+            .ok_or_else(|| Error::NotFound(task_addr(id)))?;
+        let notes = self.store.notes(id).await?;
+        let events = if with_events {
+            self.store.events(id).await?
+        } else {
+            Vec::new()
+        };
+        let description = if with_description {
+            t.description.clone()
+        } else {
+            None
+        };
+        Ok(crate::view::task_detail(t, &s, description, notes, events))
+    }
+
+    /// 给一个实例把它该收的通知送过去。立刻返回，送达在后台进行
+    /// （[`Core::deliver_pending`]）；派发用它触发（申报在后面的任务里
+    /// 也走它），命令不等它。
+    pub fn pump(&self, agent_id: Id) {
+        let Some(core) = self.self_ref.upgrade() else {
+            return; // 常驻进程正在收摊
+        };
+        tokio::spawn(async move { core.deliver_pending(agent_id).await });
+    }
+
+    /// 送通知的循环（在后台任务里跑）：一条送完记账，再看下一条，
+    /// 直到没有可送的。
+    async fn deliver_pending(&self, agent_id: Id) {
+        while let Some(job) = self.next_notice(agent_id).await {
+            let params = serde_json::to_value(DeliverParams {
+                instance: job.instance,
+                runtime_id: job.runtime_id,
+                text: job.text,
+            });
+            let error = match params {
+                Ok(params) => match self.plugins.call(&job.plugin, "deliver", params).await {
+                    Ok(_) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            agent = %agent_addr(agent_id),
+                            task = %task_addr(job.task_id),
+                            error = %error,
+                            "通知送不过去"
+                        );
+                        Some(error.to_string())
+                    }
+                },
+                Err(error) => Some(error.to_string()),
+            };
+            self.record_delivery(agent_id, job.task_id, error.as_deref())
+                .await;
+        }
+    }
+
+    /// 写锁里判定该不该送：实例活着且空闲、有排头的通知，而且这个实例
+    /// 没有别的在途送达。都满足就登记在途，把要送的东西拿出来。
+    async fn next_notice(&self, agent_id: Id) -> Option<Delivery> {
+        let _write = self.write_lock.lock().await;
+        let s = self.store.snapshot().await.ok()?;
+        let agent = s.agents.get(&agent_id)?;
+        if agent.state != AgentState::Idle {
+            return None;
+        }
+        let task_id = flow::next_delivery(&s, agent_id)?;
+        let t = s.tasks.get(&task_id)?;
+        let job = Delivery {
+            task_id,
+            plugin: agent.runtime.clone(),
+            instance: agent_addr(agent_id),
+            runtime_id: agent.runtime_id.clone().unwrap_or_default(),
+            text: notice::task(&task_addr(task_id), &t.title, &t.summary),
+        };
+        let mut delivering = self.delivering.lock().expect("送达登记的锁没被毒");
+        if !delivering.insert(agent_id) {
+            return None; // 已有一条在途，那个循环会接着送
+        }
+        Some(job)
+    }
+
+    /// 通知有了结果：写锁里记一笔 [`flow::delivery_result`]（任务还在排队的
+    /// 时候才记，等在途的这几秒里它可能已经被取消了），注销登记，叫醒等待者。
+    async fn record_delivery(&self, agent_id: Id, task_id: Id, error: Option<&str>) {
+        {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await;
+            if let Ok(s) = s
+                && let Some(t) = s.tasks.get(&task_id)
+                && t.state == TaskState::Queued
+                && t.assignee_id == Some(agent_id)
+            {
+                let change = flow::delivery_result(&s, task_id, error, now_ms());
+                if let Err(cause) = self.store.apply(&[change]).await {
+                    tracing::warn!(
+                        task = %task_addr(task_id),
+                        cause = %cause,
+                        "送达结果记不进账本"
+                    );
+                }
+            }
+            self.delivering
+                .lock()
+                .expect("送达登记的锁没被毒")
+                .remove(&agent_id);
+        }
+        self.wake.notify_waiters();
+    }
+
     /// 找种类：先在指定的插件（`--plugin`，缺省调用方所在运行时）里找，
     /// 找不到而别的插件有且只有一个同名的就用它；都不行回 `not_found`。
     fn resolve_kind(&self, preferred: Option<&str>, kind: &str) -> Result<(String, Kind), Error> {
@@ -396,6 +677,32 @@ fn can_stop(s: &Snapshot, by: &Caller, a: &Agent) -> bool {
         .under_task_id
         .or_else(|| rules::held_task(s, a.id).map(|t| t.id));
     attached.is_some_and(|u| rules::manager_of(s, u) == *by)
+}
+
+/// 一条正要送出去的通知：送给谁、走哪个插件、说什么。
+struct Delivery {
+    task_id: Id,
+    plugin: String,
+    instance: String,
+    runtime_id: String,
+    text: String,
+}
+
+/// `id` 在不在这棵子树里（`root` 自己也算）；走过的编号记下来，遇到环就停。
+fn in_subtree(s: &Snapshot, root: Id, id: Id) -> bool {
+    let mut seen = Vec::new();
+    let mut cur = Some(id);
+    while let Some(x) = cur {
+        if x == root {
+            return true;
+        }
+        if seen.contains(&x) {
+            return false; // 环，停
+        }
+        seen.push(x);
+        cur = s.tasks.get(&x).and_then(|t| t.parent_id);
+    }
+    false
 }
 
 /// 一条 `Conflict` 错误。

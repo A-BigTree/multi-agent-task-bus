@@ -8,19 +8,20 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::methods;
-use crate::model::{Error, parse_agent_addr};
+use crate::model::{Error, parse_agent_addr, parse_task_addr};
 use crate::paths::Paths;
 use crate::plugin::Host;
 use crate::plugin_proto::PROTOCOL;
 use crate::rpc::{self, RpcError};
 use crate::runtime::Core;
-use crate::view::{AgentView, KindView};
+use crate::view::{AgentView, KindView, TaskDetailView, TaskView};
 
 pub mod types;
 
 use types::{
     AgentClaimParams, AgentCreateParams, AgentKindsParams, AgentListParams, AgentStopParams,
     DiscoverParams, HelloParams, HelloResult, PluginStatus, StatusParams, StatusResult, StopParams,
+    TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams, TaskListParams,
 };
 
 /// 调用方上下文：一条方法调用能碰到的东西。
@@ -138,6 +139,75 @@ async fn agent_claim(call: &Call<'_>, p: AgentClaimParams) -> Result<AgentView, 
     call.core.agent_claim(by, id).await.map_err(Error::rpc)
 }
 
+/// `task.add`：认人，建一条任务；带 `to` 的建好就派出去。
+async fn task_add(call: &Call<'_>, p: TaskAddParams) -> Result<TaskView, RpcError> {
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.task_add(by, &p).await.map_err(Error::rpc)
+}
+
+/// `task.dispatch`：认人，把任务派给一个 Agent。地址先验，免得认了人又用不上。
+async fn task_dispatch(call: &Call<'_>, p: TaskDispatchParams) -> Result<TaskView, RpcError> {
+    let id = parse_task_addr(&p.id).map_err(Error::rpc)?;
+    let to = parse_agent_addr(&p.to).map_err(Error::rpc)?;
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core
+        .task_dispatch(by, id, to)
+        .await
+        .map_err(Error::rpc)
+}
+
+/// `task.cancel`：认人，取消一条任务（连同没结束的后代）。地址先验。
+async fn task_cancel(call: &Call<'_>, p: TaskCancelParams) -> Result<TaskView, RpcError> {
+    let id = parse_task_addr(&p.id).map_err(Error::rpc)?;
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.task_cancel(by, id).await.map_err(Error::rpc)
+}
+
+/// `task.list`：认人，列范围内的任务。
+async fn task_list(call: &Call<'_>, p: TaskListParams) -> Result<Vec<TaskView>, RpcError> {
+    let under = p
+        .under
+        .as_deref()
+        .map(parse_task_addr)
+        .transpose()
+        .map_err(Error::rpc)?;
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core
+        .task_list(by, under, p.all)
+        .await
+        .map_err(Error::rpc)
+}
+
+/// `task.get`：认人，看一条任务的详情。地址先验。
+async fn task_get(call: &Call<'_>, p: TaskGetParams) -> Result<TaskDetailView, RpcError> {
+    let id = parse_task_addr(&p.id).map_err(Error::rpc)?;
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core
+        .task_get(by, id, p.description, p.events)
+        .await
+        .map_err(Error::rpc)
+}
+
 /// 总线的 OpenRPC 文档。
 pub fn openrpc() -> Value {
     let (methods, defs) = discover();
@@ -154,6 +224,11 @@ methods! { &Call<'_>;
     "agent.kinds" => agent_kinds, AgentKindsParams => Vec<KindView>, "现在能建的种类。", errors ["invalid_params", "unavailable"];
     "agent.stop" => agent_stop, AgentStopParams => AgentView, "让插件停掉一个实例，账本记成 gone。", errors ["invalid_params", "not_found", "unavailable", "gone"];
     "agent.claim" => agent_claim, AgentClaimParams => AgentView, "把一个 Agent 的映射换到调用方现在的终端。", errors ["invalid_params", "not_found", "unavailable", "gone", "not_claimable"];
+    "task.add" => task_add, TaskAddParams => TaskView, "建一条任务：标题、简述，可选全文、父任务、前置；带 to 的建好就派。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable"];
+    "task.dispatch" => task_dispatch, TaskDispatchParams => TaskView, "把任务派给一个 Agent：通知送过去，它领取之后开始干。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable", "gone"];
+    "task.cancel" => task_cancel, TaskCancelParams => TaskView, "取消一条还没被领取的任务，没结束的后代一起取消。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable", "held", "has_running_children"];
+    "task.list" => task_list, TaskListParams => Vec<TaskView>, "自己范围里的任务，默认只列没结束的。", errors ["invalid_params", "not_found", "unavailable"];
+    "task.get" => task_get, TaskGetParams => TaskDetailView, "一条任务的详情：状态、前置、附注，可选全文和流转记录。", errors ["invalid_params", "not_found", "unavailable"];
 }
 
 #[cfg(test)]
@@ -173,7 +248,12 @@ mod tests {
                 "agent.list",
                 "agent.kinds",
                 "agent.stop",
-                "agent.claim"
+                "agent.claim",
+                "task.add",
+                "task.dispatch",
+                "task.cancel",
+                "task.list",
+                "task.get"
             ]
         );
     }
@@ -198,6 +278,11 @@ mod tests {
             "agent.kinds",
             "agent.stop",
             "agent.claim",
+            "task.add",
+            "task.dispatch",
+            "task.cancel",
+            "task.list",
+            "task.get",
         ] {
             assert!(names.contains(&name), "{name} 不在文档里");
         }
@@ -208,5 +293,9 @@ mod tests {
         assert!(doc["components"]["schemas"]["StatusResult"]["properties"]["plugins"].is_object());
         assert!(doc["components"]["schemas"]["AgentView"]["properties"]["busy"].is_object());
         assert!(doc["components"]["schemas"]["KindView"]["properties"]["command"].is_object());
+        assert!(doc["components"]["schemas"]["TaskView"]["properties"]["delivered"].is_object());
+        assert!(
+            doc["components"]["schemas"]["TaskDetailView"]["properties"]["blocked_by"].is_object()
+        );
     }
 }

@@ -66,6 +66,68 @@ Agent、任务）时被拒（`not_claimable`，退出码 9）；对应着一条�
 
 `--json` 后的字段：同 `bus agent create`，`runtime_id` 是现在这个终端的。
 
+## bus task add <标题> --summary 简述 [--description-file 文件] [--under j] [--after j]… [--to r]
+
+建一条任务：标题必给，给 Agent 看的简述必给；全文从 `--description-file`
+读，`-` 是标准输入，不带就没有全文。`--under` 把任务建在某个任务之下，
+父任务要还没结束、而且调用方是它的经手人；`--after` 列出要先完成的
+前置，有一条没完成它就停在 waiting。带 `--to` 时建好就派给那个 Agent，
+通知随即送过去，状态是 queued。
+
+什么时候用：给下级派一件新活，或者先把任务挂上去等前置完成。
+
+`--json` 后的字段：`id`（`j1` 这样的编号）、`title`、`summary`、`state`
+（`ready` 或 `waiting`，带 `--to` 是 `queued`）、`parent`（父任务的编号）、
+`after`（前置编号的数组）、`owner`（创建者的编号）、`assignee`、
+`attempt`（第几次派工）、`delivered`（通知送到没有）、`delivery_error`、
+`ended`（到没到终态）、`collected`。
+
+## bus task dispatch <j> --to <r>
+
+把任务派给一个 Agent：账本记成 queued，通知送过去，它 `bus task next`
+领取之后开始干。能派的是可派的任务，失败、丢失、已取消的也行（重派，
+另起一次尝试）；派给不在的 Agent 报 `gone`（退出码 9），任务状态不对或
+它已经排队报 `not_dispatchable`（退出码 9）。
+
+什么时候用：建任务时没带 `--to`，或者没做成的任务要换人重做。
+
+`--json` 后的字段：同 `bus task add`，`state` 是 `queued`，`assignee` 是
+派给的那个 Agent。
+
+## bus task cancel <j>
+
+取消一条还没被领取的任务：能取消的是待前置、可派、排队中的，还有没被
+持有的容器；没结束的后代一起取消。正在被干着的报 `held`（退出码 9），
+后代里有进行中的报 `has_running_children`（退出码 9），已经结束的报
+`not_dispatchable`。
+
+什么时候用：活不做了，或者上层任务的方向变了。
+
+`--json` 后的字段：同 `bus task add`，`state` 是 `cancelled`。
+
+## bus task ls [--under j] [--all]
+
+列出自己范围里的任务，按编号升序。默认只列没结束的；`--all` 连结束的
+也列上；`--under` 只看某个任务的子树（它自己也在内）。
+
+什么时候用：看看手头有哪些活、各是什么状态。
+
+`--json` 后的字段：数组，每项同 `bus task add` 的返回。
+
+## bus task get <j> [--description] [--events]
+
+看一条任务的详情；范围外的任务当不存在（`not_found`，退出码 3）。默认
+给状态、前置、附注；`--description` 连全文一起给，`--events` 连状态流转
+记录一起给。
+
+什么时候用：领取之前看全文，或者接手别人的任务时先看它走到哪了。
+
+`--json` 后的字段：`bus task add` 的全部字段，加上 `result`（Agent 交回
+来的结果）、`blocked_by`（数组，每项是前置的 `id` 和它现在的 `state`）、
+`notes`（数组，每项是 `id`、`author`、`text`、`create_time`）；带了
+`--description` 有 `description`，带了 `--events` 有 `events`（数组，
+每项是 `from`、`to`、`actor`、`detail`、`time`）。
+
 ## bus server status
 
 看常驻进程和各插件的状态。没有常驻进程时，这条命令会顺手把它拉起来再回

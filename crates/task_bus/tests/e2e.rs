@@ -215,3 +215,244 @@ fn claiming_repoints_an_agent_to_the_calling_terminal() {
         "旧终端成了新来的"
     );
 }
+
+#[test]
+fn a_task_is_created_ready_and_named_by_its_address() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    let j = s.json(&[
+        "task",
+        "add",
+        "写接口",
+        "--summary",
+        "补增删改查的 REST 接口",
+    ]);
+    assert_eq!(
+        j,
+        json!({"id":"j1","title":"写接口","summary":"补增删改查的 REST 接口","state":"ready","parent":null,
+        "after":[],"owner":"r1","assignee":null,"attempt":1,"delivered":false,"delivery_error":null,"ended":false,"collected":false})
+    );
+    let out = s.bus(&["task", "add", "写测试", "--summary", "给接口补测试"]);
+    assert_eq!(
+        String::from_utf8_lossy(out.stdout.as_bytes()),
+        "j2 可派：写测试\n"
+    );
+}
+
+#[test]
+fn text_limits_and_required_arguments_hold_at_the_command() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    let fifty = "需".repeat(50);
+    assert_eq!(
+        s.json(&["task", "add", "标题", "--summary", &fifty])["id"],
+        "j1"
+    );
+    assert_eq!(
+        s.err(&["task", "add", "标题", "--summary", &"需".repeat(51)])
+            .0,
+        6
+    );
+    assert_eq!(s.err(&["task", "add", "只有标题"]).0, 2);
+    assert_eq!(s.err(&["task", "add", "", "--summary", "s"]).0, 6);
+}
+
+#[test]
+fn the_full_text_comes_from_a_file_or_stdin() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    let path = s.root().join("task.md");
+    std::fs::write(&path, "# 全文\n第一行\n").unwrap();
+    let out = s.bus_in(
+        &[
+            "task",
+            "add",
+            "一",
+            "--summary",
+            "s",
+            "--description-file",
+            path.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert!(out.status.success());
+    s.bus_in(
+        &[
+            "task",
+            "add",
+            "二",
+            "--summary",
+            "s",
+            "--description-file",
+            "-",
+        ],
+        "# 从管道来\n".as_bytes(),
+    );
+    let one = s.json(&["task", "get", "j1", "--description"]);
+    let two = s.json(&["task", "get", "j2", "--description"]);
+    assert_eq!(
+        (
+            one["description"].as_str().unwrap(),
+            two["description"].as_str().unwrap()
+        ),
+        ("# 全文\n第一行\n", "# 从管道来\n")
+    );
+    assert!(
+        s.json(&["task", "get", "j1"]).get("description").is_none(),
+        "不带选项不返回全文"
+    );
+}
+
+#[test]
+fn a_task_with_unfinished_prerequisites_waits() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    let j2 = s.json(&["task", "add", "二", "--summary", "s2", "--after", "j1"]);
+    assert_eq!(j2["state"], "waiting");
+    assert_eq!(j2["after"], json!(["j1"]));
+    assert_eq!(
+        s.json(&["task", "get", "j2"])["blocked_by"],
+        json!([{"id":"j1","state":"ready"}])
+    );
+    assert_eq!(
+        s.err(&["task", "add", "三", "--summary", "s", "--after", "j9"])
+            .1["kind"],
+        "not_found"
+    );
+    assert_eq!(
+        s.err(&["task", "add", "三", "--summary", "s", "--under", "j9"])
+            .1["kind"],
+        "not_found"
+    );
+}
+
+#[test]
+fn add_with_to_dispatches_and_delivers_the_notice() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    let j = s.json(&[
+        "task",
+        "add",
+        "写接口",
+        "--summary",
+        "给订单模块补齐增删改查的 REST 接口",
+        "--to",
+        &r2,
+    ]);
+    assert_eq!(
+        (
+            j["state"].as_str().unwrap(),
+            j["assignee"].as_str().unwrap()
+        ),
+        ("queued", "r2")
+    );
+    wait_until("通知送达", || deliver_count(&s) == 1);
+    assert_eq!(
+        delivered(&s)[0],
+        json!({"instance":"r2","text":
+        "[bus] 新任务 j1「写接口」：给订单模块补齐增删改查的 REST 接口。\n运行 bus task next 领取全文。"})
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["delivered"], true);
+}
+
+#[test]
+fn a_notice_with_quotes_newlines_and_emoji_survives_the_round_trip() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    let summary = "引号\" 换行\n 和 🚀";
+    s.json(&["task", "add", "标题", "--summary", summary, "--to", &r2]);
+    wait_until("通知送达", || deliver_count(&s) == 1);
+    assert_eq!(
+        delivered(&s)[0]["text"],
+        format!("[bus] 新任务 j1「标题」：{summary}。\n运行 bus task next 领取全文。")
+    );
+}
+
+#[test]
+fn a_delivery_error_is_recorded_on_the_task() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "blocked");
+    s.json(&["task", "add", "标题", "--summary", "s", "--to", &r2]);
+    wait_until("记下送不过去", || {
+        s.json(&["task", "get", "j1"])["delivery_error"].is_string()
+    });
+    let t = s.json(&["task", "get", "j1"]);
+    assert_eq!(
+        (
+            t["state"].as_str().unwrap(),
+            t["delivered"].as_bool().unwrap(),
+            t["delivery_error"].as_str().unwrap()
+        ),
+        ("queued", false, "Agent 在等人点权限")
+    );
+}
+
+#[test]
+fn a_swallowed_notice_still_counts_as_delivered() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "swallow");
+    s.json(&["task", "add", "标题", "--summary", "s", "--to", &r2]);
+    wait_until("送达", || {
+        s.json(&["task", "get", "j1"])["delivered"] == true
+    });
+    assert_eq!(
+        s.json(&["task", "get", "j1"])["state"],
+        "queued",
+        "接手以领取为准，这里只是送到了"
+    );
+}
+
+#[test]
+fn dispatch_follows_the_rules() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    s.json(&["task", "dispatch", "j1", "--to", &r2]);
+    assert_eq!(
+        s.err(&["task", "dispatch", "j1", "--to", &r2]).1["kind"],
+        "not_dispatchable"
+    );
+    assert_eq!(
+        s.err(&["task", "dispatch", "j1", "--to", "r9"]).1["kind"],
+        "not_found"
+    );
+    assert_eq!(
+        s.err(&["task", "dispatch", "j9", "--to", &r2]).1["kind"],
+        "not_found"
+    );
+}
+
+#[test]
+fn cancel_lists_and_get_speak_in_addresses() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    s.json(&["task", "add", "二", "--summary", "s2"]);
+    assert_eq!(s.json(&["task", "cancel", "j2"])["state"], "cancelled");
+    let open = s.json(&["task", "ls", "--json"]);
+    assert_eq!(
+        open.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["j1"]
+    );
+    assert_eq!(
+        s.json(&["task", "ls", "--all", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        s.err(&["task", "cancel", "j2"]).1["kind"],
+        "not_dispatchable",
+        "结束了的不能再取消"
+    );
+    assert!(
+        s.bus(&["task", "ls"]).stdout.starts_with("j1"),
+        "给人看的输出从编号开始"
+    );
+}

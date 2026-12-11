@@ -1,0 +1,302 @@
+//! 范围规则：按映射认人、忙闲、经手人、上级，还有谁看得到什么。
+//!
+//! 全部是吃 [`Snapshot`] 吐答案的纯函数，不碰账本；任务 6 的流转规则和
+//! 后面的命令都建在它们上面。
+
+use crate::model::{Agent, AgentState, Caller, Id, Task, TaskState};
+use crate::store::Snapshot;
+
+/// 范围检查的目标：一条任务，或一个 Agent。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Task(Id),
+    Agent(Id),
+}
+
+/// 按运行时映射认人：对上「哪种运行时、运行时里的 ID」，给一条活着的记录。
+///
+/// 「活着」是还没标成 [`AgentState::Gone`]；同一个映射对上多条时，取编号最小的。
+pub fn live_agent_by_mapping<'a>(
+    s: &'a Snapshot,
+    runtime: &str,
+    runtime_id: &str,
+) -> Option<&'a Agent> {
+    s.agents.values().find(|a| {
+        a.state != AgentState::Gone
+            && a.runtime == runtime
+            && a.runtime_id.as_deref() == Some(runtime_id)
+    })
+}
+
+/// 派给它、还在进行中或阻塞的任务；同一时刻有多条时，取编号最小的。
+pub fn held_task(s: &Snapshot, agent_id: Id) -> Option<&Task> {
+    s.tasks
+        .values()
+        .find(|t| t.assignee_id == Some(agent_id) && is_held(t))
+}
+
+/// 手上有没有正在干的活：[`held_task`] 有结果就算忙。
+pub fn busy(s: &Snapshot, agent_id: Id) -> bool {
+    held_task(s, agent_id).is_some()
+}
+
+/// 经手人：这个任务的子树眼下归谁管。
+///
+/// 根任务从自己往上找，子任务从父任务往上找——任务派出去就归领的人干，
+/// 但它归上面的持有者管，父任务换人时整棵子树跟着走；第一个被持有的任务，
+/// 它的持有者就是经手人；一路没人持有就是创建者；都没有就是操作者。
+/// 找到的 Agent 已经不在，也当操作者。
+pub fn manager_of(s: &Snapshot, task_id: Id) -> Caller {
+    let task = s.tasks.get(&task_id);
+    let start = task.and_then(|t| t.parent_id).unwrap_or(task_id);
+    answer_of(s, held_holder_upward(s, start), task)
+}
+
+/// 上级：把任务派出去的那一方。
+///
+/// 从这个任务的父任务往上找，第一个被持有的任务，它的持有者就是上级；
+/// 一路没人持有就是创建者；都没有就是操作者。找到的 Agent 已经不在，也当操作者。
+pub fn superior_of(s: &Snapshot, task_id: Id) -> Caller {
+    let task = s.tasks.get(&task_id);
+    let held = task
+        .and_then(|t| t.parent_id)
+        .and_then(|parent| held_holder_upward(s, parent));
+    answer_of(s, held, task)
+}
+
+/// 谁看得到什么。操作者看整本账；Agent 的范围是五条：
+///
+/// 1. 它自己；
+/// 2. 它创建的每个 Agent；
+/// 3. 它创建的每条任务，只这条本身；
+/// 4. 它经手——是经手人或持有者——的每条任务，连同整棵子树
+///    （沿 `parent_id` 展开，走过的编号记下来，遇到环就停）；
+/// 5. 持有或创建了上述任务的 Agent，以及在这些任务的子树里建出来的 Agent。
+pub fn visible(s: &Snapshot, viewer: Caller, target: Target) -> bool {
+    let Caller(me) = viewer;
+    let Some(me) = me else {
+        return true; // 操作者看得到整本账
+    };
+    // 第 3 条：我创建的任务，只这条本身。
+    let created: Vec<Id> = s
+        .tasks
+        .values()
+        .filter(|t| t.owner_id == Some(me))
+        .map(|t| t.id)
+        .collect();
+    // 第 4 条：我经手的任务，子树从这里展开。
+    let roots: Vec<Id> = s
+        .tasks
+        .values()
+        .filter(|t| {
+            manager_of(s, t.id) == Caller(Some(me)) || (t.assignee_id == Some(me) && is_held(t))
+        })
+        .map(|t| t.id)
+        .collect();
+    match target {
+        Target::Task(id) => created.contains(&id) || in_any_subtree(s, &roots, id),
+        Target::Agent(id) => visible_agent(s, me, id, &created, &roots),
+    }
+}
+
+/// 「被持有」：派给了人，而且还在进行中或阻塞。
+fn is_held(t: &Task) -> bool {
+    t.assignee_id.is_some() && matches!(t.state, TaskState::Running | TaskState::Blocked)
+}
+
+/// 从 `start` 沿 `parent_id` 往上找第一个被持有的任务，返回它的持有者；
+/// 走过的编号记下来，遇到环就停。
+fn held_holder_upward(s: &Snapshot, start: Id) -> Option<Id> {
+    let mut seen = Vec::new();
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        if seen.contains(&id) {
+            return None; // 环，停
+        }
+        seen.push(id);
+        let Some(t) = s.tasks.get(&id) else { break };
+        if is_held(t) {
+            return t.assignee_id;
+        }
+        cur = t.parent_id;
+    }
+    None
+}
+
+/// 找到的答案：先轮到找到的持有者，没有就用任务的创建者；
+/// 轮到的 Agent 已经不在（或查无此人），就当操作者。
+fn answer_of(s: &Snapshot, holder: Option<Id>, task: Option<&Task>) -> Caller {
+    let candidate = holder.or_else(|| task.and_then(|t| t.owner_id));
+    match candidate {
+        Some(id)
+            if s.agents
+                .get(&id)
+                .is_some_and(|a| a.state != AgentState::Gone) =>
+        {
+            Caller(Some(id))
+        }
+        _ => Caller(None),
+    }
+}
+
+/// `id` 在不在这棵子树里（`root` 自己也算）；走过的编号记下来，遇到环就停。
+fn in_subtree(s: &Snapshot, root: Id, id: Id) -> bool {
+    let mut seen = Vec::new();
+    let mut cur = Some(id);
+    while let Some(x) = cur {
+        if x == root {
+            return true;
+        }
+        if seen.contains(&x) {
+            return false; // 环，停
+        }
+        seen.push(x);
+        cur = s.tasks.get(&x).and_then(|t| t.parent_id);
+    }
+    false
+}
+
+/// `id` 落不落在这批子树根的任何一棵里。
+fn in_any_subtree(s: &Snapshot, roots: &[Id], id: Id) -> bool {
+    roots.iter().any(|root| in_subtree(s, *root, id))
+}
+
+/// 第 1、2、5 条对 Agent 的范围检查；`created`、`roots` 是 [`visible`] 算好的两份。
+fn visible_agent(s: &Snapshot, me: Id, id: Id, created: &[Id], roots: &[Id]) -> bool {
+    let Some(a) = s.agents.get(&id) else {
+        return false;
+    };
+    if id == me {
+        return true; // 第 1 条：它自己
+    }
+    if a.owner_id == Some(me) {
+        return true; // 第 2 条：它创建的每个 Agent
+    }
+    // 第 5 条：持有或创建了上述任务的 Agent……
+    let in_scope = |t: &Task| created.contains(&t.id) || in_any_subtree(s, roots, t.id);
+    if s.tasks
+        .values()
+        .any(|t| in_scope(t) && (t.assignee_id == Some(id) || t.owner_id == Some(id)))
+    {
+        return true;
+    }
+    // ……以及在这些任务的子树里建出来的 Agent。
+    match a.under_task_id {
+        Some(under) => in_any_subtree(s, roots, under),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{AgentOrigin, AgentState, TaskState};
+    use crate::runtime::flow::{agent, task};
+    use crate::store::Snapshot;
+
+    use super::*;
+
+    /// `r1` 自己来登记；`r2`、`r3` 是 `r1` 拉起的。
+    /// `j1`、`j2` 归 `r1` 创建；`j1` 派给 `r2`，进行中；`j2` 可派。
+    /// `j5` 归 `r1` 创建，派给 `r2`，进行中。
+    /// `j6` 归 `r2` 创建，父任务 `j5`，派给 `r3`，进行中。
+    /// `r4` 是 `r2` 建的，建在 `j5` 之下，空闲。
+    fn fixture() -> Snapshot {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(1, agent(1, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), None));
+        s.agents
+            .insert(3, agent(3, AgentOrigin::Created, Some(1), None));
+        s.agents
+            .insert(4, agent(4, AgentOrigin::Created, Some(2), Some(5)));
+        s.tasks
+            .insert(1, task(1, None, Some(1), Some(2), TaskState::Running));
+        s.tasks
+            .insert(2, task(2, None, Some(1), None, TaskState::Ready));
+        s.tasks
+            .insert(5, task(5, None, Some(1), Some(2), TaskState::Running));
+        s.tasks
+            .insert(6, task(6, Some(5), Some(2), Some(3), TaskState::Running));
+        s
+    }
+
+    #[test]
+    fn the_holder_takes_over_a_dispatched_task_and_the_creator_becomes_its_superior() {
+        let s = fixture();
+        assert_eq!(manager_of(&s, 5), Caller(Some(2)));
+        assert_eq!(superior_of(&s, 5), Caller(Some(1)));
+        assert_eq!(
+            superior_of(&s, 6),
+            Caller(Some(2)),
+            "子任务的上级是父任务的持有者"
+        );
+        assert_eq!(
+            manager_of(&s, 2),
+            Caller(Some(1)),
+            "没人领的任务，经手人是创建者"
+        );
+    }
+
+    #[test]
+    fn a_master_sees_its_own_layer_and_a_holder_sees_the_whole_subtree() {
+        let s = fixture();
+        let sees = |v, t| visible(&s, Caller(Some(v)), Target::Task(t));
+        assert!(sees(1, 1) && sees(1, 5) && sees(2, 5) && sees(2, 6) && sees(3, 6));
+        assert!(!sees(1, 6), "主控看不到下级的下级");
+        assert!(!sees(3, 5), "下级看不到父任务之外的东西");
+        assert!(
+            visible(&s, Caller(Some(2)), Target::Agent(4)),
+            "建在子树里的 Agent 跟着子树走"
+        );
+        assert!(!visible(&s, Caller(Some(1)), Target::Agent(4)));
+        assert!(
+            visible(&s, Caller(None), Target::Task(6)),
+            "操作者看得到整本账"
+        );
+    }
+
+    #[test]
+    fn rehanding_a_parent_moves_its_whole_subtree_to_the_new_holder() {
+        let mut s = fixture();
+        s.tasks.get_mut(&5).unwrap().assignee_id = Some(9);
+        s.agents
+            .insert(9, agent(9, AgentOrigin::Created, Some(1), None));
+        assert_eq!(manager_of(&s, 6), Caller(Some(9)));
+        assert_eq!(superior_of(&s, 5), Caller(Some(1)));
+        assert!(visible(&s, Caller(Some(9)), Target::Agent(4)));
+        assert!(
+            !visible(&s, Caller(Some(9)), Target::Task(1)),
+            "接手的人看不到主控的其他任务"
+        );
+    }
+
+    #[test]
+    fn a_gone_creator_leaves_the_task_to_the_operator() {
+        let mut s = fixture();
+        s.agents.get_mut(&1).unwrap().state = AgentState::Gone;
+        assert_eq!(manager_of(&s, 2), Caller(None));
+        assert_eq!(superior_of(&s, 5), Caller(None));
+    }
+
+    #[test]
+    fn busy_means_holding_a_running_or_blocked_task() {
+        let mut s = fixture();
+        assert!(busy(&s, 2) && busy(&s, 3) && !busy(&s, 1) && !busy(&s, 4));
+        s.tasks.get_mut(&1).unwrap().state = TaskState::Queued;
+        assert!(busy(&s, 2), "j1 不算持有了，但 j5 还在手上");
+    }
+
+    #[test]
+    fn a_mapping_finds_only_live_agents() {
+        let mut s = Snapshot::default();
+        let mut a = agent(1, AgentOrigin::Joined, None, None);
+        a.runtime = "fake".into();
+        a.runtime_id = Some("t1".into());
+        s.agents.insert(1, a.clone());
+        assert_eq!(live_agent_by_mapping(&s, "fake", "t1").unwrap().id, 1);
+        a.state = AgentState::Gone;
+        s.agents.insert(1, a);
+        assert!(live_agent_by_mapping(&s, "fake", "t1").is_none());
+    }
+}

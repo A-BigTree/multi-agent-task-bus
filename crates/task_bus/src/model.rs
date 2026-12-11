@@ -238,7 +238,7 @@ pub struct Kind {
 }
 
 /// 调用方：`Some(id)` 是某个 Agent 代发，`None` 是操作者本人。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller(pub Option<Id>);
 
 /// 账本层的错误；`rpc()` 把它换成线上的 [`RpcError`]。

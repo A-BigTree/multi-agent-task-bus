@@ -1,0 +1,1668 @@
+{
+  "components": {
+    "schemas": {
+      "AgentClaimParams": {
+        "description": "`agent.claim` 的参数：`id` 是 `r1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要认领的 Agent，`r1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "AgentCreateParams": {
+        "description": "`agent.create` 的参数。",
+        "properties": {
+          "cwd": {
+            "description": "工作目录，必须给。",
+            "type": "string"
+          },
+          "kind": {
+            "description": "要建的种类，`bus agent kinds` 里列的。",
+            "type": "string"
+          },
+          "name": {
+            "description": "给人看的名字，缺省用种类名。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin": {
+            "description": "用哪个插件；缺省先在调用方所在运行时的插件里找。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "cwd"
+        ],
+        "type": "object"
+      },
+      "AgentKindsParams": {
+        "description": "`agent.kinds` 的参数。",
+        "type": "object"
+      },
+      "AgentListParams": {
+        "description": "`agent.list` 的参数。",
+        "type": "object"
+      },
+      "AgentStopParams": {
+        "description": "`agent.stop` 的参数：`id` 是 `r1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要停的 Agent，`r1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "AgentView": {
+        "description": "一条 Agent 记录的线上形状。",
+        "properties": {
+          "busy": {
+            "description": "手上有没有正在干的活。",
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "extra": {
+            "description": "插件报的扩展信息，没有就是空对象。"
+          },
+          "id": {
+            "description": "`r1` 这样的地址。",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "description": "`joined`（自己加进来的）或 `created`（总线拉起的）。",
+            "type": "string"
+          },
+          "owner": {
+            "description": "创建者的地址，操作者建的就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "description": "运行时标识，就是插件名。",
+            "type": "string"
+          },
+          "runtime_id": {
+            "description": "运行时那边的标识，拉起后才有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`starting`、`idle`、`gone`。",
+            "type": "string"
+          },
+          "under_task": {
+            "description": "建在哪个任务之下，`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "runtime",
+          "state",
+          "origin",
+          "cwd",
+          "extra",
+          "busy"
+        ],
+        "type": "object"
+      },
+      "BlockedBy": {
+        "description": "一条前置任务现在的状态。",
+        "properties": {
+          "id": {
+            "description": "`j1` 这样的地址。",
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "DiscoverParams": {
+        "description": "`rpc.discover` 的参数。",
+        "type": "object"
+      },
+      "EventView": {
+        "description": "任务状态机上的一条流转记录。",
+        "properties": {
+          "actor": {
+            "description": "触发者的地址，总线自己记的就没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "from": {
+            "description": "原状态，新建时没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time": {
+            "description": "记下的时刻，毫秒。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "to",
+          "detail",
+          "time"
+        ],
+        "type": "object"
+      },
+      "HelloParams": {
+        "description": "`hello` 的参数。",
+        "type": "object"
+      },
+      "HelloResult": {
+        "description": "`hello` 的回答。客户端也要把它读回来，所以两个方向都派生。",
+        "properties": {
+          "identity_env": {
+            "description": "插件声明要看的身份变量，调用方从自己环境里读出来随请求带回。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "methods": {
+            "description": "总线认的方法名。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "protocol": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol",
+          "version",
+          "identity_env",
+          "methods"
+        ],
+        "type": "object"
+      },
+      "KindView": {
+        "description": "一类可拉起种类的线上形状。",
+        "properties": {
+          "command": {
+            "description": "拉起命令，插件可以不报。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "runtime": {
+            "description": "哪个插件（运行时）能建它。",
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "runtime",
+          "summary",
+          "command"
+        ],
+        "type": "object"
+      },
+      "NoteView": {
+        "description": "任务下的一条附注。",
+        "properties": {
+          "author": {
+            "description": "谁写的，`r1` 这样的地址，人写的就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "create_time": {
+            "description": "记下的时刻，毫秒。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "create_time"
+        ],
+        "type": "object"
+      },
+      "PluginStatus": {
+        "description": "一个插件现在的处境。",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ReportState": {
+        "description": "申报的目标状态：还在干、卡住了、做完了、做不成。",
+        "oneOf": [
+          {
+            "const": "running",
+            "description": "领了在干，或者卡过之后接着干。",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "卡住了，`--note` 的问题落成一条附注，主控好搭手。",
+            "type": "string"
+          },
+          {
+            "const": "done",
+            "description": "做完了，结果随 `--result` 或 `--result-file` 给。",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "做不成，原因随结果一起给。",
+            "type": "string"
+          }
+        ]
+      },
+      "StatusParams": {
+        "description": "`server.status` 的参数。",
+        "type": "object"
+      },
+      "StatusResult": {
+        "description": "`server.status` 的回答。",
+        "properties": {
+          "pid": {
+            "description": "常驻进程的 pid。",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plugins": {
+            "description": "各插件现在的处境。",
+            "items": {
+              "$ref": "#/components/schemas/PluginStatus"
+            },
+            "type": "array"
+          },
+          "uptime_ms": {
+            "description": "常驻进程跑了多久，毫秒。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "总线的版本。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pid",
+          "uptime_ms",
+          "version",
+          "plugins"
+        ],
+        "type": "object"
+      },
+      "StopParams": {
+        "description": "`server.stop` 的参数。",
+        "type": "object"
+      },
+      "TaskAddParams": {
+        "description": "`task.add` 的参数。",
+        "properties": {
+          "after": {
+            "default": [],
+            "description": "要先完成的前置任务，可以给多条。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "description": "任务的全文。命令行从 `--description-file` 读进来送上；\n直接调方法的把文字放这里。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "description": "给 Agent 看的简述。",
+            "type": "string"
+          },
+          "title": {
+            "description": "一句话标题。",
+            "type": "string"
+          },
+          "to": {
+            "description": "建好就派给这个 Agent，`r2` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "under": {
+            "description": "建在哪个任务之下，`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "TaskCancelParams": {
+        "description": "`task.cancel` 的参数：`id` 是 `j1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要取消的任务，`j1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "TaskDetailView": {
+        "description": "一条任务的详情：[`TaskView`] 的全部字段，加上全文、结果、前置、附注\n和状态流转记录。全文只在调用方要了的时候给（`--description`），\n流转记录同（`--events`）。",
+        "properties": {
+          "after": {
+            "description": "前置任务的地址。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "assignee": {
+            "description": "派给了哪个 Agent，还没派就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempt": {
+            "description": "第几次派工，从 1 起。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "blocked_by": {
+            "description": "各条前置任务现在的状态。",
+            "items": {
+              "$ref": "#/components/schemas/BlockedBy"
+            },
+            "type": "array"
+          },
+          "collected": {
+            "description": "结果被上级取走了没有。",
+            "type": "boolean"
+          },
+          "delivered": {
+            "description": "通知送到了没有。",
+            "type": "boolean"
+          },
+          "delivery_error": {
+            "description": "通知送不过去的原因。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended": {
+            "description": "到没到终态。",
+            "type": "boolean"
+          },
+          "events": {
+            "description": "状态流转记录。",
+            "items": {
+              "$ref": "#/components/schemas/EventView"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "`j1` 这样的地址。",
+            "type": "string"
+          },
+          "notes": {
+            "description": "任务下的附注。",
+            "items": {
+              "$ref": "#/components/schemas/NoteView"
+            },
+            "type": "array"
+          },
+          "owner": {
+            "description": "创建者的地址，操作者建的就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "父任务的地址，根任务没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "Agent 交回来的结果，还没交就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`waiting`、`ready`、`queued`、`running`、`blocked`、`done`、`failed`、\n`lost`、`cancelled`。",
+            "type": "string"
+          },
+          "summary": {
+            "description": "给 Agent 看的简述。",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "summary",
+          "state",
+          "after",
+          "attempt",
+          "delivered",
+          "ended",
+          "collected",
+          "blocked_by",
+          "notes",
+          "events"
+        ],
+        "type": "object"
+      },
+      "TaskDispatchParams": {
+        "description": "`task.dispatch` 的参数：`id` 是 `j1`、`to` 是 `r2` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要派的任务，`j1` 这样的地址。",
+            "type": "string"
+          },
+          "to": {
+            "description": "派给哪个 Agent，`r2` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "to"
+        ],
+        "type": "object"
+      },
+      "TaskGetParams": {
+        "description": "`task.get` 的参数：`id` 是 `j1` 这样的地址。",
+        "properties": {
+          "description": {
+            "description": "连全文一起给。",
+            "type": "boolean"
+          },
+          "events": {
+            "description": "连状态流转记录一起给。",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "要看的任务，`j1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "events"
+        ],
+        "type": "object"
+      },
+      "TaskListParams": {
+        "description": "`task.list` 的参数。",
+        "properties": {
+          "all": {
+            "description": "连已经结束的也列上。",
+            "type": "boolean"
+          },
+          "under": {
+            "description": "只列这个任务的子树，`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "all"
+        ],
+        "type": "object"
+      },
+      "TaskNextParams": {
+        "description": "`task.next` 的参数：领的是调用方自己的活，没有别的参数。",
+        "type": "object"
+      },
+      "TaskNoteParams": {
+        "description": "`task.note` 的参数：`id` 是 `j1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要写附注的任务，`j1` 这样的地址。",
+            "type": "string"
+          },
+          "text": {
+            "description": "附注的正文。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "TaskNotesParams": {
+        "description": "`task.notes` 的参数：`id` 是 `j1` 这样的地址。",
+        "properties": {
+          "id": {
+            "description": "要看附注的任务，`j1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "TaskReportParams": {
+        "description": "`task.report` 的参数：`task` 是 `j1` 这样的地址。",
+        "properties": {
+          "note": {
+            "description": "阻塞时的问题，写成任务的附注。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "结束时的结果文字。命令行从 `--result-file` 读进来送上；\n直接调方法的把文字放这里。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReportState",
+            "description": "申报成什么状态。"
+          },
+          "task": {
+            "description": "要申报的任务，`j1` 这样的地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "state"
+        ],
+        "type": "object"
+      },
+      "TaskView": {
+        "description": "一条任务记录的线上形状。",
+        "properties": {
+          "after": {
+            "description": "前置任务的地址。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "assignee": {
+            "description": "派给了哪个 Agent，还没派就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempt": {
+            "description": "第几次派工，从 1 起。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "collected": {
+            "description": "结果被上级取走了没有。",
+            "type": "boolean"
+          },
+          "delivered": {
+            "description": "通知送到了没有。",
+            "type": "boolean"
+          },
+          "delivery_error": {
+            "description": "通知送不过去的原因。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended": {
+            "description": "到没到终态。",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "`j1` 这样的地址。",
+            "type": "string"
+          },
+          "owner": {
+            "description": "创建者的地址，操作者建的就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "父任务的地址，根任务没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`waiting`、`ready`、`queued`、`running`、`blocked`、`done`、`failed`、\n`lost`、`cancelled`。",
+            "type": "string"
+          },
+          "summary": {
+            "description": "给 Agent 看的简述。",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "summary",
+          "state",
+          "after",
+          "attempt",
+          "delivered",
+          "ended",
+          "collected"
+        ],
+        "type": "object"
+      },
+      "TaskWaitParams": {
+        "description": "`task.wait` 的参数：等范围内的任务出现需要调用方处理的事。",
+        "properties": {
+          "tasks": {
+            "default": [],
+            "description": "只等点名的这几条，`j1` 这样的地址；给了就不管 `--under`。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout": {
+            "description": "最多等多少秒；不给就读配置（缺省 180）。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "under": {
+            "description": "只等这个任务的子树（不含它自己），`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "WaitResult": {
+        "description": "`bus wait` 的回答：为什么回、范围里的任务都在什么状态、哪些需要\n调用方处理。",
+        "properties": {
+          "actions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "需要调用方处理的：任务地址 → [`action_of`] 给的原因。",
+            "type": "object"
+          },
+          "reason": {
+            "description": "`news` 是有要处理的；`settled` 是范围里没有还开着的任务了；\n`timeout` 是等到了点，算一次签到，不是失败。",
+            "type": "string"
+          },
+          "tasks": {
+            "description": "范围里的任务，按编号升序。",
+            "items": {
+              "$ref": "#/components/schemas/TaskView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reason",
+          "tasks",
+          "actions"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "task-bus",
+    "version": "0.1.0"
+  },
+  "methods": [
+    {
+      "description": "和总线握手：协议版本、要看的身份变量、可用方法。",
+      "errors": [],
+      "name": "hello",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/HelloParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HelloResult"
+        }
+      }
+    },
+    {
+      "description": "看常驻进程和各插件的状态。",
+      "errors": [],
+      "name": "server.status",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/StatusParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StatusResult"
+        }
+      }
+    },
+    {
+      "description": "让常驻进程回完这条就退出。",
+      "errors": [],
+      "name": "server.stop",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/StopParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": true
+      }
+    },
+    {
+      "description": "整份 OpenRPC 文档。",
+      "errors": [],
+      "name": "rpc.discover",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DiscoverParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": true
+      }
+    },
+    {
+      "description": "建一个 Agent：插件拉起实例，账本记下映射。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.create",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentCreateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentView"
+        }
+      }
+    },
+    {
+      "description": "自己范围里的 Agent；操作者看整本账。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.list",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AgentView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "现在能建的种类。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "agent.kinds",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentKindsParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/KindView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "让插件停掉一个实例，账本记成 gone。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
+        }
+      ],
+      "name": "agent.stop",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentStopParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentView"
+        }
+      }
+    },
+    {
+      "description": "把一个 Agent 的映射换到调用方现在的终端。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_claimable"
+          },
+          "message": "not_claimable"
+        }
+      ],
+      "name": "agent.claim",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AgentClaimParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AgentView"
+        }
+      }
+    },
+    {
+      "description": "建一条任务：标题、简述，可选全文、父任务、前置；带 to 的建好就派。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_dispatchable"
+          },
+          "message": "not_dispatchable"
+        }
+      ],
+      "name": "task.add",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskAddParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskView"
+        }
+      }
+    },
+    {
+      "description": "把任务派给一个 Agent：通知送过去，它领取之后开始干。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_dispatchable"
+          },
+          "message": "not_dispatchable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
+        }
+      ],
+      "name": "task.dispatch",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskDispatchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskView"
+        }
+      }
+    },
+    {
+      "description": "取消一条还没被领取的任务，没结束的后代一起取消。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_dispatchable"
+          },
+          "message": "not_dispatchable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "held"
+          },
+          "message": "held"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "has_running_children"
+          },
+          "message": "has_running_children"
+        }
+      ],
+      "name": "task.cancel",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskCancelParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskView"
+        }
+      }
+    },
+    {
+      "description": "自己范围里的任务，默认只列没结束的。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.list",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/TaskView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "一条任务的详情：状态、前置、附注，可选全文和流转记录。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.get",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskGetParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskDetailView"
+        }
+      }
+    },
+    {
+      "description": "领取派给自己的下一条任务：转进行中，回详情、全文和附注；没有就回空。",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "usage"
+          },
+          "message": "usage"
+        }
+      ],
+      "name": "task.next",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskNextParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/TaskDetailView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "description": "申报进度：running、blocked（问题落成附注）、done、failed（带结果）。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_open"
+          },
+          "message": "not_open"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "children_pending"
+          },
+          "message": "children_pending"
+        }
+      ],
+      "name": "task.report",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskReportParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskDetailView"
+        }
+      }
+    },
+    {
+      "description": "在任务上写一条附注：经手人、持有者、上级、操作者都行。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.note",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskNoteParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TaskDetailView"
+        }
+      }
+    },
+    {
+      "description": "一条任务的附注，按先后排。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.notes",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskNotesParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/NoteView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "等范围内的任务出现需要调用方处理的事，或者到点签到。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "task.wait",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TaskWaitParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WaitResult"
+        }
+      }
+    }
+  ],
+  "openrpc": "1.3.2"
+}

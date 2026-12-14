@@ -440,14 +440,41 @@ impl Host {
     ///
     /// 不止就绪的：插件挂了，它声明过的变量也算数——调用方环境里带着它
     /// 声明的变量就得报错，不能把调用方当成操作者（设计第 5.2 节）。
+    /// 还没握手的插件，配置里声明过的 `detect` 顶上；握过手的以 `hello`
+    /// 报的为准。
     pub fn identity_vars(&self) -> Vec<(String, Detect)> {
-        self.inner
+        let declared: Vec<(String, Option<Detect>)> = self
+            .inner
             .plugins
             .lock()
             .expect("插件表的锁没被毒")
             .iter()
-            .filter_map(|(name, entry)| entry.detect.clone().map(|detect| (name.clone(), detect)))
-            .collect()
+            .map(|(name, entry)| (name.clone(), entry.detect.clone()))
+            .collect();
+        let mut vars = Vec::new();
+        for (name, detect) in declared {
+            match detect {
+                Some(detect) => vars.push((name, detect)),
+                None => {
+                    // 配置里声明过的，握手之前也算数；没声明就没有。
+                    if let Some(id_env) = self
+                        .inner
+                        .launches
+                        .get(&name)
+                        .and_then(|c| c.detect.clone())
+                    {
+                        vars.push((
+                            name,
+                            Detect {
+                                id_env,
+                                env: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        vars
     }
 
     /// 插件现在的处境；不认识的插件算不可用。

@@ -17,6 +17,7 @@
 //! - `crash-once`：第一次启动时登记完就退出，留下记号文件；之后和 `ok` 一样。
 //! - `crash-after-start`：第一次收到 `start` 时先把实例记进 `started`，
 //!   然后不回话直接退出；被重新拉起后和 `ok` 一样。
+//! - `die-before-hello`：一启动就退出，不读输入，握手必然失败。
 //! - `hang-start`、`hang-deliver`：对应的请求永远不回。
 //! - `slow-start`：和 `ok` 一样，另外 `start` 先睡 `FAKE_PLUGIN_SLOW_MS`
 //!   毫秒（缺省 600）再照常回答，好让总线在拉起回来之前把记录停掉。
@@ -41,6 +42,8 @@ fn main() {
         std::process::exit(0);
     };
     match mode.as_str() {
+        // die-before-hello：一启动就退出，不读输入，握手必然失败。
+        "die-before-hello" => std::process::exit(0),
         "ok" | "bad-version" | "bad-version-exit" | "fail-start" | "blocked" | "swallow"
         | "gone-on-file" | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver"
         | "noisy" | "slow-start" | "slow-start-late" => {
@@ -54,7 +57,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy、slow-start、slow-start-late"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、die-before-hello、noisy、slow-start、slow-start-late"
             );
             std::process::exit(2);
         }

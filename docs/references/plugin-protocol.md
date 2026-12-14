@@ -8,7 +8,7 @@
 
 ## `hello`
 
-总线到插件的第一条请求。`config` 是这个插件自己的设置：配置文件里它那一段去掉 `command` 之后的内容。插件不用读总线的配置文件，它的设置和别的插件的互不相干。
+总线到插件的第一条请求。`config` 是这个插件自己的设置：配置文件里它那一段去掉 `command` 和 `detect` 之后的内容。插件不用读总线的配置文件，它的设置和别的插件的互不相干。
 
 | 字段 | 说明 |
 |---|---|
@@ -19,7 +19,7 @@
 | `params.root` | 总线的根目录 |
 | `params.config` | 这个插件自己的设置 |
 
-回答里的 `detect` 是插件声明的认领规则：`id_env` 是运行时里的 ID 所在的环境变量，`env` 是它认领时还要看的其他变量。
+回答里的 `detect` 是插件声明的认领规则：`id_env` 是运行时里的 ID 所在的环境变量，`env` 是它认领时还要看的其他变量。配置里也可以声明一个 `detect`：它是总线在握手之前就知道要看的 ID 变量，可选；握过手以插件报的为准。
 
 ```json
 {"id":1,"method":"hello","params":{"protocol":1,"bus":"0.1.0","plugin":"herdr-core","root":"/Users/me/.task-bus","config":{"hc":"hc","agent":{"mf-glm":{"summary":"MyFlicker，glm-5.4","command":["mf","-m","glm-5.4"]}},"params":{"identify":[],"start":["--no-notify"],"deliver":[],"stop":[],"probe":[]}}}}

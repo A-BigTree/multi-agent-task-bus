@@ -134,6 +134,28 @@ fn a_declared_variable_whose_plugin_is_down_is_an_error_not_the_operator() {
 }
 
 #[test]
+fn a_config_declared_variable_is_checked_before_the_handshake() {
+    let mut s = Session::new();
+    s.config_detect("die-before-hello", "HC_TERMINAL_ID");
+    s.as_terminal(Some("t1"));
+    let (code, err) = s.err(&["agent", "ls"]);
+    assert_eq!(
+        (code, err["kind"].as_str().unwrap()),
+        (5, "unavailable"),
+        "带着它的调用方不能被当成操作者"
+    );
+    assert_eq!(
+        task_bus::client::hello(&s.paths()).unwrap().identity_env,
+        ["HC_TERMINAL_ID"]
+    );
+    s.as_terminal(None);
+    assert!(
+        s.bus(&["agent", "ls"]).status.success(),
+        "没有这个变量的调用方照常是操作者"
+    );
+}
+
+#[test]
 fn creating_an_agent_records_the_mapping_the_plugin_reports() {
     let mut s = Session::new();
     let (r2, t2) = master_and_worker(&mut s, "ok");

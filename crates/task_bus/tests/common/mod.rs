@@ -64,6 +64,16 @@ impl Session {
         std::fs::write(self.root().join("home/config/config.toml"), text).expect("写配置");
     }
 
+    /// 和 [`Session::config`] 一样，另外加一行 `detect = "<detect>"`：
+    /// 插件在配置里声明总线要在握手前认的 ID 变量。
+    pub fn config_detect(&self, mode: &str, detect: &str) {
+        let text = format!(
+            "[plugin.fake]\ncommand = ['{}', '--fake-plugin', '{mode}']\ndetect = \"{detect}\"\n",
+            fake_plugin_exe().display()
+        );
+        std::fs::write(self.root().join("home/config/config.toml"), text).expect("写配置");
+    }
+
     /// 跑一把 `bus`，喂它 stdin。
     pub fn bus(&self, args: &[&str]) -> Output {
         self.bus_in(args, b"")

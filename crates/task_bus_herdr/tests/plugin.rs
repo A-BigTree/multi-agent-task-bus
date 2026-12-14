@@ -56,3 +56,44 @@ fn the_plugin_exits_when_its_input_ends() {
         start.elapsed()
     );
 }
+
+#[test]
+fn fake_agent_emits_osc_7501_and_exits_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake_agent"))
+        .args(["worker", dir.path().to_str().unwrap()])
+        .env("HC_TERMINAL_ID", "t9")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("\x1b]7501;state=idle:app=fake_agent\x1b\\")
+    );
+    let fast = std::process::Command::new(env!("CARGO_BIN_EXE_fake_agent"))
+        .args(["exit-soon", dir.path().to_str().unwrap()])
+        .env("FAKE_AGENT_EXIT_MS", "50")
+        .env("HC_TERMINAL_ID", "t9")
+        .output()
+        .unwrap();
+    assert!(fast.status.success());
+}
+
+#[test]
+fn fake_agent_silent_mode_never_emits_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake_agent"))
+        .args(["silent", dir.path().to_str().unwrap()])
+        .env("HC_TERMINAL_ID", "t9")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("7501"));
+}

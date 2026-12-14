@@ -15,6 +15,13 @@ path = "src/lib.rs"
 name = "bus-plugin-herdr"
 path = "src/main.rs"
 
+# 假执行 Agent：假 `hc` 和真 `hc` 两组测试共用的替身。注册成 bin，测试才能用
+# `CARGO_BIN_EXE_fake_agent` 拿到编译期的绝对路径（CI 上测试二进制会被挪走，
+# 按目录找同目录产物在那里不成立）。
+[[bin]]
+name = "fake_agent"
+path = "tests/fake_agent.rs"
+
 # 每个测试文件注册一个目标：夹具里用 `CARGO_BIN_EXE_bus-plugin-herdr`
 # 才能拿到编译期的插件绝对路径（CI 上测试二进制会被挪走，按目录找不成立）。
 [[test]]

@@ -83,6 +83,57 @@ fn fake_agent_emits_osc_7501_and_exits_when_asked() {
 }
 
 #[test]
+fn fake_hc_runs_an_agent_trims_ls_and_enforces_name_and_blocked() {
+    let f = Fixture::new();
+    let run = f.hc_json(&[
+        "run",
+        "--bg",
+        "--json",
+        "--label",
+        "task-bus=r2",
+        "--cwd",
+        "/tmp",
+        "--name",
+        "w1",
+        "--no-notify",
+        "--",
+        env!("CARGO_BIN_EXE_fake_agent"),
+        "blocked",
+        f.agent_dir().to_str().unwrap(),
+    ]);
+    let addr = run["address"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (
+            run["state"].as_str().unwrap(),
+            run["notify"].as_bool().unwrap()
+        ),
+        ("live", false)
+    );
+    // 撞名拒绝
+    assert_eq!(
+        f.hc_err(&["run", "--bg", "--json", "--name", "w1", "--", "true"])["kind"],
+        "name_taken"
+    );
+    // ls 按 label 过滤，且不带 labels 和 argv
+    let listed = f.hc_json(&["ls", "--all", "--json", "--label", "task-bus=r2"]);
+    assert_eq!(listed["terminals"][0]["address"], addr);
+    assert!(listed["terminals"][0].get("labels").is_none());
+    assert!(listed["terminals"][0].get("argv").is_none());
+    // 等 fake_agent 报出 blocked，再测 send 拒绝
+    wait_until("报出 blocked", || {
+        f.hc_json(&["get", "--json", &addr])["status"]["state"] == "blocked"
+    });
+    assert_eq!(
+        f.hc_err(&["send", "--json", &addr, "hi"])["kind"],
+        "blocked"
+    );
+    // kill 再 rm
+    assert_eq!(f.hc_json(&["kill", "--json", &addr])["state"], "finished");
+    assert_eq!(f.hc_json(&["rm", "--json", &addr])["removed"], addr);
+    assert_eq!(f.hc_err(&["get", "--json", &addr])["kind"], "not_found");
+}
+
+#[test]
 fn fake_agent_silent_mode_never_emits_status() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake_agent"))

@@ -3,13 +3,16 @@
 //! 自带变量的干净环境里，stdin/stdout 都接管道。
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
 /// 一个插件进程：写入端、读线程送来的通道、下一个 id，外加等通知时
@@ -210,4 +213,418 @@ pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(100));
     }
     panic!("等不到：{what}");
+}
+
+// ---------------------------------------------------------------------------
+// 测试夹具 Fixture：临时目录 + 环境，驱动「真插件 → 假 hc → fake_agent」
+// 这条链。
+// ---------------------------------------------------------------------------
+
+/// workspace 的 `bus` 可执行文件（和 `bus-plugin-herdr` 同目录的产物）。
+pub fn bus_exe() -> PathBuf {
+    let path = Path::new(env!("CARGO_BIN_EXE_bus-plugin-herdr"))
+        .parent()
+        .expect("CARGO_BIN_EXE_bus-plugin-herdr 没带目录")
+        .join("bus");
+    if !path.exists() {
+        panic!("找不到 bus：请用 cargo test --workspace 跑（它会把 workspace 的 bin 都编出来）");
+    }
+    path
+}
+
+/// 一套隔离的测试环境：临时目录里放着 `bin/hc`（软链到假 hc）、假 hc 的
+/// 状态目录、fake_agent 的控制目录、`bus` 的 `TASK_BUS_HOME` 和工作目录；
+/// 外加一份子进程们共用的环境。Drop 时停掉 `bus` 常驻进程、收掉残留的
+/// holder 进程。
+// 夹具的方法覆盖任务 9–16 的全部需要（计划的预检表钉死的），当前这个
+// 测试目标还用不到一批，先压住 dead_code 告警。
+#[allow(dead_code)]
+pub struct Fixture {
+    /// 临时根目录，Drop 时自然删掉。
+    root: TempDir,
+    /// `bin/`：`hc` 软链在这里，插在 PATH 最前。
+    bin: PathBuf,
+    /// 假 hc 的状态目录（`FAKE_HC_DIR`）。
+    hc_dir: PathBuf,
+    /// fake_agent 的控制目录（bus.env、inbox 日志、exit-<t> 都在这里）。
+    agent_dir: PathBuf,
+    /// `bus` 的根目录（`TASK_BUS_HOME`，套接字在 `run/bus.sock`）。
+    home: PathBuf,
+    /// 工作目录（`root_str()` 给 `--cwd` 用）。
+    work: PathBuf,
+    /// 子进程们共用的环境。
+    env: BTreeMap<String, String>,
+}
+
+#[allow(dead_code)]
+impl Fixture {
+    /// 搭一套环境：建目录、软链假 hc、写 bus.env、拼环境表。
+    pub fn new() -> Fixture {
+        let root = TempDir::new().expect("建临时根目录");
+        let bin = root.path().join("bin");
+        let hc_dir = root.path().join("hc");
+        let agent_dir = root.path().join("agents");
+        let home = root.path().join("home");
+        let work = root.path().join("work");
+        for dir in [&bin, &hc_dir, &agent_dir, &work] {
+            fs::create_dir_all(dir).expect("建不了夹具目录");
+        }
+        for dir in ["config", "db", "logs", "run"] {
+            fs::create_dir_all(home.join(dir)).expect("建不了 TASK_BUS_HOME 的子目录");
+        }
+        symlink(env!("CARGO_BIN_EXE_fake_hc"), bin.join("hc")).expect("软链不了 bin/hc");
+        fs::write(
+            agent_dir.join("bus.env"),
+            format!(
+                "BUS_BIN={}\nTASK_BUS_HOME={}\n",
+                bus_exe().display(),
+                home.display()
+            ),
+        )
+        .expect("写不了 bus.env");
+        let env = BTreeMap::from([
+            (
+                "PATH".to_owned(),
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+            ("HOME".to_owned(), home.display().to_string()),
+            ("TASK_BUS_HOME".to_owned(), home.display().to_string()),
+            ("FAKE_HC_DIR".to_owned(), hc_dir.display().to_string()),
+            ("BUS_BIN".to_owned(), bus_exe().display().to_string()),
+            ("BUS_HERDR_POLL_MS".to_owned(), "50".to_owned()),
+            ("FAKE_HC_STARTED_MS".to_owned(), "400".to_owned()),
+        ]);
+        Fixture {
+            root,
+            bin,
+            hc_dir,
+            agent_dir,
+            home,
+            work,
+            env,
+        }
+    }
+
+    /// `bin/hc` 的绝对路径（假 hc 的软链）。
+    pub fn hc_bin(&self) -> PathBuf {
+        self.bin.join("hc")
+    }
+
+    /// 假 hc 的状态目录（`FAKE_HC_DIR`）。
+    pub fn hc_dir(&self) -> &Path {
+        &self.hc_dir
+    }
+
+    /// 同上，字符串形式。
+    pub fn hc_dir_str(&self) -> String {
+        self.hc_dir.display().to_string()
+    }
+
+    /// 夹具的环境表（给要自己 spawn 子进程的测试用）。
+    pub fn hc_env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    /// fake_agent 的控制目录。
+    pub fn agent_dir(&self) -> &Path {
+        &self.agent_dir
+    }
+
+    /// 同上，字符串形式。
+    pub fn agent_dir_str(&self) -> String {
+        self.agent_dir.display().to_string()
+    }
+
+    /// 工作目录（`<root>/work`），给 `--cwd` 用。
+    pub fn root_str(&self) -> String {
+        self.work.display().to_string()
+    }
+
+    /// 改一个环境变量（要在拉起子进程之前调）。
+    pub fn set_env(&mut self, key: &str, value: &str) {
+        self.env.insert(key.to_owned(), value.to_owned());
+    }
+
+    /// 跑一条假 hc（caller 语义：环境里没有 `HC_TERMINAL_ID` 就不设；需要
+    /// 指定 caller 的测试自己 spawn）。
+    pub fn hc(&self, args: &[&str]) -> Output {
+        Command::new(self.hc_bin())
+            .args(args)
+            .env_clear()
+            .envs(&self.env)
+            .output()
+            .expect("跑不起来假 hc")
+    }
+
+    /// 跑一条假 hc，断言成功并解析 stdout 的 JSON。
+    pub fn hc_json(&self, args: &[&str]) -> Value {
+        let out = self.hc(args);
+        assert!(
+            out.status.success(),
+            "hc {args:?} 失败了（{}）：{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+            panic!(
+                "hc {args:?} 的 stdout 不是 JSON（{error}）：{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    /// 跑一条假 hc，断言失败并解析 stderr 里的 `error` 对象。
+    pub fn hc_err(&self, args: &[&str]) -> Value {
+        let out = self.hc(args);
+        assert!(
+            !out.status.success(),
+            "hc {args:?} 竟然成功了：{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|error| {
+            panic!(
+                "hc {args:?} 的 stderr 不是 JSON（{error}）：{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        parsed["error"].clone()
+    }
+
+    /// 在夹具环境里拉起一个插件进程。
+    pub fn plugin(&self) -> Plugin {
+        Plugin::spawn(&self.env)
+    }
+
+    /// 同上，环境里再叠几条变量。
+    pub fn plugin_with_env(&self, extra: &[(&str, &str)]) -> Plugin {
+        let mut env = self.env.clone();
+        for (key, value) in extra {
+            env.insert((*key).to_owned(), (*value).to_owned());
+        }
+        Plugin::spawn(&env)
+    }
+
+    /// 插件设置 JSON：每个种类 `command` 原样照抄调用给的参数尾部，
+    /// `params.start = ["--no-notify"]`。
+    pub fn herdr_config_with(&self, kinds: &[(&str, &[&str])]) -> String {
+        let mut agent = Map::new();
+        for (name, command) in kinds {
+            agent.insert(
+                (*name).to_owned(),
+                json!({"summary": format!("假 Agent：{name}"), "command": command}),
+            );
+        }
+        json!({"hc": "hc", "agent": agent, "params": {"start": ["--no-notify"]}}).to_string()
+    }
+
+    /// 只有 `worker` 一个种类的设置。
+    pub fn herdr_config_worker(&self) -> String {
+        let exe = env!("CARGO_BIN_EXE_fake_agent");
+        let dir = self.agent_dir_str();
+        self.herdr_config_with(&[("worker", &[exe, "worker", dir.as_str()])])
+    }
+
+    /// 八个种类齐备的设置；kind 名到 fake_agent 模式名的映射只在这里。
+    pub fn herdr_config_all_modes(&self) -> String {
+        let exe = env!("CARGO_BIN_EXE_fake_agent");
+        let dir = self.agent_dir_str();
+        self.herdr_config_with(&[
+            ("master", &[exe, "master", dir.as_str()]),
+            ("worker", &[exe, "worker", dir.as_str()]),
+            ("silent", &[exe, "silent", dir.as_str()]),
+            ("blocked", &[exe, "blocked", dir.as_str()]),
+            ("deaf", &[exe, "deaf", dir.as_str()]),
+            ("busy", &[exe, "busy-then-idle", dir.as_str()]),
+            ("exit_soon", &[exe, "exit-soon", dir.as_str()]),
+            ("lurk", &[exe, "lurk", dir.as_str()]),
+        ])
+    }
+
+    /// 直接往 state.json 塞一条外部终端（无 holder、无 pid、labels 空、
+    /// notify true、turn 0、parent null、foreground 照 cwd），测 `identify`
+    /// 和 `probe` 用。
+    pub fn seed_terminal(
+        &self,
+        addr: &str,
+        name: Option<&str>,
+        argv: &[&str],
+        cwd: &str,
+        status: Option<&str>,
+        live: bool,
+    ) {
+        let now = now_ms();
+        let record = json!({
+            "address": addr,
+            "name": name,
+            "labels": {},
+            "argv": argv,
+            "cwd": cwd,
+            "state": if live { "live" } else { "finished" },
+            "pid": null,
+            "exit_code": if live { Value::Null } else { json!(0) },
+            "signal": null,
+            "reason": if live { Value::Null } else { json!("exited") },
+            "created_ms": now,
+            "finished_ms": if live { Value::Null } else { json!(now) },
+            "status": status.map(|word| json!({"state": word, "kind": null, "app": "agent"})),
+            "status_ms": if status.is_some() { json!(now) } else { Value::Null },
+            "turn": 0,
+            "parent": null,
+            "notify": true,
+            "foreground": {"cwd": cwd},
+            "reported": status.is_some(),
+        });
+        let _guard = lock_state(&self.hc_dir);
+        let mut state = read_state(&self.hc_dir);
+        state.insert(addr.to_owned(), record);
+        write_state(&self.hc_dir, &state);
+    }
+
+    /// 假 hc 的调用流水（`invocations.jsonl` 逐行解析，坏行 panic 带上下文）。
+    pub fn invocations(&self) -> Vec<Value> {
+        read_jsonl(&self.hc_dir.join("invocations.jsonl"), "invocations.jsonl")
+    }
+
+    /// 假 hc 的送达流水（`sent.jsonl` 逐行解析，坏行 panic 带上下文）。
+    pub fn sent(&self) -> Vec<Value> {
+        read_jsonl(&self.hc_dir.join("sent.jsonl"), "sent.jsonl")
+    }
+
+    /// 跑一条 `bus` 子命令：`HC_TERMINAL_ID` 只在给了终端号时设置。
+    pub fn bus(&self, terminal: Option<&str>, args: &[&str]) -> Output {
+        let mut command = Command::new(bus_exe());
+        command.args(args).env_clear().envs(&self.env);
+        if let Some(terminal) = terminal {
+            command.env("HC_TERMINAL_ID", terminal);
+        }
+        command.output().expect("跑不起来 bus")
+    }
+
+    /// 跑一条 `bus` 子命令（自动补 `--json`），断言成功并解析 stdout。
+    pub fn bus_json(&self, terminal: Option<&str>, args: &[&str]) -> Value {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let out = self.bus(terminal, &full);
+        assert!(
+            out.status.success(),
+            "bus {args:?} 失败了（{}）：{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+            panic!(
+                "bus {args:?} 的 stdout 不是 JSON（{error}）：{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    /// 跑一条 `bus` 子命令，断言失败，回退出码和 stderr 里的 `error` 对象。
+    pub fn bus_err(&self, terminal: Option<&str>, args: &[&str]) -> (i32, Value) {
+        let out = self.bus(terminal, args);
+        assert!(
+            !out.status.success(),
+            "bus {args:?} 竟然成功了：{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|error| {
+            panic!(
+                "bus {args:?} 的 stderr 不是 JSON（{error}）：{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().unwrap_or(-1), parsed["error"].clone())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // 先停 bus 常驻进程（没有就直接成功），等套接字消失。
+        let _ = self.bus(None, &["server", "stop"]);
+        let sock = self.home.join("run").join("bus.sock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sock.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        // 再收掉 state.json 里残留的 holder（只杀 holder_pid，绝不碰
+        // seed_terminal 塞的 pid 字段）。
+        if let Ok(state) = fs::read_to_string(self.hc_dir.join("state.json"))
+            && let Ok(Value::Object(records)) = serde_json::from_str::<Value>(&state)
+        {
+            for record in records.values() {
+                if let Some(pid) = record.get("holder_pid").and_then(Value::as_u64) {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .output();
+                }
+            }
+        }
+    }
+}
+
+// 同上：这些影子实现在部分测试目标里暂时没人调，压住告警。
+/// 和假 hc 同一套进程间锁：`state.lock` 上的排它文件锁，等锁循环重试。
+/// 返回的 `File` 活多久锁就活多久。
+#[allow(dead_code)]
+fn lock_state(dir: &Path) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("state.lock"))
+        .expect("开不了 state.lock");
+    loop {
+        match file.try_lock() {
+            Ok(()) => return file,
+            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(2)),
+            Err(error) => panic!("state.lock 锁不上：{error}"),
+        }
+    }
+}
+
+/// 读 state.json（夹具侧的影子实现，和假 hc 的同一套约定）。
+#[allow(dead_code)]
+fn read_state(dir: &Path) -> Map<String, Value> {
+    fs::read_to_string(dir.join("state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// 原子写 state.json（夹具侧的影子实现）。
+#[allow(dead_code)]
+fn write_state(dir: &Path, state: &Map<String, Value>) {
+    let tmp = dir.join("state.json.tmp");
+    let text = serde_json::to_string(state).expect("state 序列化不了");
+    fs::write(&tmp, text).expect("state.json.tmp 写不了");
+    fs::rename(&tmp, dir.join("state.json")).expect("state.json 换不了名");
+}
+
+/// 逐行解析一个 jsonl 文件；坏行 panic 带上下文（空行跳过，非对象行也
+/// 容忍——领不到任务时 fake_agent 会记 `null` 行）。
+#[allow(dead_code)]
+fn read_jsonl(path: &Path, what: &str) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+        .map(|(i, line)| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("{what} 第 {} 行读不懂（{error}）：{line}", i + 1))
+        })
+        .collect()
+}
+
+/// 现在的毫秒时间戳（夹具侧）。
+#[allow(dead_code)]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|at| at.as_millis() as u64)
+        .unwrap_or(0)
 }

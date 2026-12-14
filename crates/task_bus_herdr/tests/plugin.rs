@@ -394,6 +394,51 @@ fn stop_kills_and_removes_and_cleans_up_an_abandoned_start() {
 }
 
 #[test]
+fn probe_finds_created_by_label_reattaches_watch_and_keeps_live_joined_terminals() {
+    let f = Fixture::new();
+    // 先起一个插件拉起 r2，然后关掉这个插件（模拟插件崩溃重启）
+    let t2 = {
+        let mut p1 = f.plugin();
+        p1.hello(&f.herdr_config_all_modes()).unwrap();
+        p1.call("start", json!({"instance": "r2", "kind": "master", "name": "m2", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned()
+    };
+    // 再塞一个没有 label 的外部 joined 主控终端 t1，和一个已结束的终端 t8
+    f.seed_terminal("t1", Some("lead"), &["mf"], "/repo", Some("idle"), true);
+    f.seed_terminal("t8", None, &["mf"], "/repo", None, false);
+    // 新插件进程：用 probe 对账（r2 故意不传 runtime_id，测按 label 找回）
+    let mut p2 = f.plugin();
+    p2.hello(&f.herdr_config_all_modes()).unwrap();
+    let res = p2
+        .call(
+            "probe",
+            json!({"instances": [
+                {"instance": "r1", "runtime_id": "t1"},
+                {"instance": "r2", "runtime_id": null},
+                {"instance": "r3", "runtime_id": null},
+                {"instance": "r8", "runtime_id": "t8"},
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(
+        res["alive"],
+        json!([{"instance": "r1", "runtime_id": "t1"}, {"instance": "r2", "runtime_id": t2}])
+    );
+    assert_eq!(res["gone"], json!(["r3", "r8"]));
+    // 确认 r2 已经重新挂上盯梢（Review Focus #4）：这时 kill 它仍会发 gone
+    f.hc_json(&["kill", "--json", &t2]);
+    let n = p2
+        .notification(Duration::from_secs(5))
+        .expect("probe 补挂盯梢后 kill 仍要发 gone");
+    assert_eq!(
+        (
+            n["method"].as_str().unwrap(),
+            n["params"]["instance"].as_str().unwrap()
+        ),
+        ("gone", "r2")
+    );
+}
+
+#[test]
 fn fake_agent_silent_mode_never_emits_status() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake_agent"))

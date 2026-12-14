@@ -19,7 +19,8 @@ use tokio::time::sleep;
 use crate::hc::{Feature, Hc};
 use crate::name;
 use crate::proto::{
-    DeliverParams, Failure, ID_ENV, IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams,
+    Alive, DeliverParams, Failure, ID_ENV, IdentifyOk, IdentifyParams, ProbeOk, ProbeParams,
+    StartOk, StartParams, StopParams,
 };
 use crate::ready::{self, Decision};
 use crate::record;
@@ -259,6 +260,74 @@ pub async fn deliver(state: &State, params: DeliverParams) -> Result<Value, Fail
         }
         sleep(interval).await;
     }
+}
+
+/// `probe`：对账一批实例。每个实例先按标签列我们的终端——有活着的就
+/// 记进 `alive` 并重新挂上盯梢（插件崩溃重启后靠这一步找回实例、续上
+/// `gone` 通知）；列表非空但全是已结束、或列表为空又没带 `runtime_id`，
+/// 记进 `gone`；列表为空但带了非空 `runtime_id`（外部 `joined` 的终端
+/// 没有我们的标签）就查那一条：活着记 `alive`（按已裁定不盯梢），不在
+/// 或已结束记 `gone`。列终端的命令或查终端的其他错误直接往上传——宁可
+/// 让调用方重试，也不把活实例误标 `gone`。
+pub async fn probe(state: &State, params: ProbeParams) -> Result<ProbeOk, Failure> {
+    let mut alive = Vec::new();
+    let mut gone = Vec::new();
+    for item in params.instances {
+        // 按标签列出我们的终端。
+        let label = record::label(&item.instance);
+        let value = state
+            .hc
+            .run_json(Some(Feature::Probe), &["--label", label.as_str()])
+            .await?;
+        let records = record::parse_list(&value)?;
+        // 有活着的：找回实例，重新挂上盯梢（重复调用安全）。
+        let found = records
+            .iter()
+            .find(|record| record.live())
+            .map(|record| record.address.clone());
+        if let Some(address) = found {
+            state
+                .watcher
+                .watch(state.hc.clone(), item.instance.clone(), address.clone());
+            alive.push(Alive {
+                instance: item.instance,
+                runtime_id: address,
+            });
+            continue;
+        }
+        // 列表非空但全是已结束：没了。
+        if !records.is_empty() {
+            gone.push(item.instance);
+            continue;
+        }
+        // 列表为空：带了非空 runtime_id 就查那条外部终端，没带就是没了。
+        let Some(runtime_id) = item.runtime_id.filter(|id| !id.is_empty()) else {
+            gone.push(item.instance);
+            continue;
+        };
+        match state
+            .hc
+            .run_json(Some(Feature::Identify), &[runtime_id.as_str()])
+            .await
+        {
+            Ok(value) => {
+                if record::parse_record(&value)?.live() {
+                    // joined 的终端不盯：控制方已定的裁定。
+                    alive.push(Alive {
+                        instance: item.instance,
+                        runtime_id,
+                    });
+                } else {
+                    gone.push(item.instance);
+                }
+            }
+            // 查不到：没了。
+            Err(failure) if failure.kind == "not_found" => gone.push(item.instance),
+            // 其他错误中断整个 probe。
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(ProbeOk { alive, gone })
 }
 
 /// `stop`：停掉一个实例的终端并删记录。先把实例标进 [`State::abandoned`]，

@@ -25,7 +25,8 @@ use tokio::sync::mpsc;
 
 use proto::{
     DeliverParams, Detect, Failure, HelloOk, HelloParams, ID_ENV, IdentifyParams, Kind,
-    Notification, PROTOCOL, RUNTIME, RegisterParams, Reply, Request, StartParams, StopParams,
+    Notification, PROTOCOL, ProbeParams, RUNTIME, RegisterParams, Reply, Request, StartParams,
+    StopParams,
 };
 use settings::Settings;
 
@@ -110,11 +111,12 @@ async fn handle(
         "start" => handle_start(request, tx, state).await,
         "deliver" => handle_deliver(request, tx, state).await,
         "stop" => handle_stop(request, tx, state).await,
+        "probe" => handle_probe(request, tx, state).await,
         _ => {
             let failure = Failure::new(
                 "unknown_method",
                 format!("这个插件不认得方法 {}", request.method),
-                "这一版实现 hello、identify、start、deliver、stop",
+                "这一版实现 hello、identify、start、deliver、stop、probe",
             );
             send_reply(&tx, request.id, Err(failure));
         }
@@ -317,6 +319,37 @@ async fn handle_stop(
         }
     };
     send_reply(&tx, request.id, ops::stop(&state, params).await);
+}
+
+/// `probe`：同 `start` 的路数，回答是 [`ProbeOk`]，在这里统一变成 JSON。
+async fn handle_probe(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
+    let Some(state) = plugin_state(&state) else {
+        send_reply(&tx, request.id, Err(not_ready(&request.method)));
+        return;
+    };
+    let params: ProbeParams = match serde_json::from_value(request.params) {
+        Ok(params) => params,
+        Err(error) => {
+            send_reply(
+                &tx,
+                request.id,
+                Err(Failure::new(
+                    "invalid_params",
+                    format!("probe 的参数不对：{error}"),
+                    "",
+                )),
+            );
+            return;
+        }
+    };
+    let outcome = ops::probe(&state, params)
+        .await
+        .map(|ok| serde_json::to_value(ok).expect("ProbeOk 总能变成 JSON"));
+    send_reply(&tx, request.id, outcome);
 }
 
 /// 把一条回复交给写任务。

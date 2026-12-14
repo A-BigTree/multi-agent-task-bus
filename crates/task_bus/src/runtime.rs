@@ -724,26 +724,16 @@ impl Core {
 
     /// 看一眼：有需要调用方处理的，先取走能取走的结果再回 `news`；范围
     /// 里没有还开着的任务了，回 `settled`；都开着又暂时没事，回 `None`
-    /// 接着等下去。
+    /// 接着等下去。点名的任务查存在、查范围，在 [`wait::watch_ids`] 里。
     async fn look(&self, by: &Caller, watch: &Watch) -> Result<Option<WaitResult>, Error> {
         let s = self.store.snapshot().await?;
-        // 点名的和子树的根都得在账上，不然整个等待就落空了。
-        match watch {
-            Watch::Ids(ids) => {
-                for id in ids {
-                    if !s.tasks.contains_key(id) {
-                        return Err(Error::NotFound(task_addr(*id)));
-                    }
-                }
-            }
-            Watch::Under(root) => {
-                if !s.tasks.contains_key(root) {
-                    return Err(Error::NotFound(task_addr(*root)));
-                }
-            }
-            Watch::MyLayer => {}
+        // 子树的根得在账上，不然整个等待就落空了。
+        if let Watch::Under(root) = watch
+            && !s.tasks.contains_key(root)
+        {
+            return Err(Error::NotFound(task_addr(*root)));
         }
-        let ids = wait::watch_ids(&s, by.clone(), watch);
+        let ids = wait::watch_ids(&s, by.clone(), watch)?;
         let mut tasks = Vec::new();
         let mut actions = BTreeMap::new();
         let mut ended = Vec::new();
@@ -796,10 +786,11 @@ impl Core {
         }))
     }
 
-    /// 到点的签到：把范围里的任务原样报一遍，`actions` 是空的。
+    /// 到点的签到：把范围里的任务原样报一遍，`actions` 是空的。范围检查
+    /// 和 [`Core::look`] 一个口径，等待半路被交出去的任务不外泄。
     async fn sign_in(&self, by: &Caller, watch: &Watch) -> Result<WaitResult, Error> {
         let s = self.store.snapshot().await?;
-        let ids = wait::watch_ids(&s, by.clone(), watch);
+        let ids = wait::watch_ids(&s, by.clone(), watch)?;
         let tasks = ids
             .iter()
             .filter_map(|id| s.tasks.get(id))

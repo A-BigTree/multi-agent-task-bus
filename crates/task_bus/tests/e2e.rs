@@ -991,6 +991,31 @@ fn wait_times_out_as_a_check_in_with_exit_code_0() {
 }
 
 #[test]
+fn wait_on_a_task_out_of_scope_reports_not_found() {
+    let mut s = Session::new();
+    let (_r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    // 执行者点名等主控自己留着、没派给它的任务：范围之外，当不存在。
+    let (code, err) = s.err_as(Some("t2"), &["wait", "j1"]);
+    assert_eq!((err["kind"].as_str().unwrap(), code), ("not_found", 3));
+    // 默认范围里也没有这条：签到不带出范围外的详情。
+    let r = s.json_as(Some("t2"), &["wait"]);
+    assert_eq!(r["reason"], "settled");
+    assert!(
+        r["tasks"].as_array().unwrap().is_empty(),
+        "范围外的任务不进等待结果"
+    );
+}
+
+#[test]
+fn a_wait_timeout_past_the_limit_is_invalid_params_not_a_panic() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    let (code, err) = s.err(&["wait", "--timeout", "1e20"]);
+    assert_eq!((err["kind"].as_str().unwrap(), code), ("invalid_params", 6));
+}
+
+#[test]
 fn wait_cut_by_a_stopping_daemon_reports_unavailable() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");

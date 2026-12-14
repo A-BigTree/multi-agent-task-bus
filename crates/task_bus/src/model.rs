@@ -153,7 +153,7 @@ pub struct Agent {
     /// 给人看的名字。
     pub name: String,
     pub origin: AgentOrigin,
-    /// 归属的任务（`j` 行），没有就是自由身。
+    /// 谁创建的；发起者（自己加进来的）为空。
     pub owner_id: Option<Id>,
     /// 正在跟哪个任务干活。
     pub under_task_id: Option<Id>,
@@ -182,7 +182,7 @@ pub struct Task {
     pub parent_id: Option<Id>,
     /// 必须先完成的前置任务。
     pub after_ids: Vec<Id>,
-    /// 归属的任务（`j` 行），根任务没有。
+    /// 谁创建的；操作者建的为空。
     pub owner_id: Option<Id>,
     /// 派给了哪个 Agent。
     pub assignee_id: Option<Id>,

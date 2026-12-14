@@ -284,7 +284,8 @@ async fn task_wait(call: &Call<'_>, p: TaskWaitParams) -> Result<WaitResult, Rpc
                     "等的时间得是非负的秒数，收到 {secs}"
                 )));
             }
-            Duration::from_secs_f64(secs)
+            Duration::try_from_secs_f64(secs)
+                .map_err(|_| RpcError::invalid_params(format!("等的时间超出上限，收到 {secs}")))?
         }
     };
     let by = call

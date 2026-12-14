@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::TaskState;
 
 /// 调用方的身份环境变量。schema 里跳过（`#[schemars(skip)]`），CLI 里也跳过
-/// （`#[command(skip)]`），只有 serde 线上认识它。
+/// （`#[arg(skip)]`），只有 serde 线上认识它。
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema, clap::Args)]
 pub struct CallerEnv {
     /// 身份变量和取值。

@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::model::{Caller, Id, Task, TaskState};
+use crate::model::{Caller, Error, Id, Task, TaskState, task_addr};
 use crate::runtime::flow::UNCLAIMED_MS;
 use crate::runtime::rules;
 use crate::store::Snapshot;
@@ -24,26 +24,41 @@ pub enum Watch {
     Ids(Vec<Id>),
     /// 这个任务的子树，不含它自己。
     Under(Id),
-    /// 自己这一层：自己建的任务；操作者看整本账。
+    /// 自己这一层：上级是我的任务（设计第 9 节）；操作者看整本账。
     MyLayer,
 }
 
 /// 等待要看的目标：没结束的任务，加上结束了但结果还没被取走的；点名的
-/// （[`Watch::Ids`]）哪怕取走了也报。按编号升序。
-pub fn watch_ids(s: &Snapshot, by: Caller, watch: &Watch) -> Vec<Id> {
+/// （[`Watch::Ids`]）哪怕取走了也报。按编号升序。点名的先查存在、再查
+/// 范围（设计第 6 节），范围之外的整条回「不存在」；子树只报看得到的，
+/// 兜底剔除范围外的。
+pub fn watch_ids(s: &Snapshot, by: Caller, watch: &Watch) -> Result<Vec<Id>, Error> {
     let named = matches!(watch, Watch::Ids(_));
     let mut ids: Vec<Id> = match watch {
-        Watch::Ids(ids) => ids.clone(),
+        Watch::Ids(ids) => {
+            for id in ids {
+                if !s.tasks.contains_key(id)
+                    || !rules::visible(s, by.clone(), rules::Target::Task(*id))
+                {
+                    return Err(Error::NotFound(task_addr(*id)));
+                }
+            }
+            ids.clone()
+        }
         Watch::Under(root) => s
             .tasks
             .values()
-            .filter(|t| t.id != *root && rules::in_subtree(s, *root, t.id))
+            .filter(|t| {
+                t.id != *root
+                    && rules::in_subtree(s, *root, t.id)
+                    && rules::visible(s, by.clone(), rules::Target::Task(t.id))
+            })
             .map(|t| t.id)
             .collect(),
         Watch::MyLayer => s
             .tasks
             .values()
-            .filter(|t| by.0.is_none_or(|me| t.owner_id == Some(me)))
+            .filter(|t| by.0.is_none() || rules::superior_of(s, t.id) == by)
             .map(|t| t.id)
             .collect(),
     };
@@ -54,7 +69,7 @@ pub fn watch_ids(s: &Snapshot, by: Caller, watch: &Watch) -> Vec<Id> {
     });
     ids.sort_unstable();
     ids.dedup();
-    ids
+    Ok(ids)
 }
 
 /// 等待判断的辅助信息：最近一次进入阻塞的时刻，和上级在那之后答复过没有。
@@ -132,7 +147,7 @@ pub struct WaitResult {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{AgentOrigin, Caller, TaskState};
+    use crate::model::{AgentOrigin, Caller, Id, TaskState};
     use crate::runtime::flow::{UNCLAIMED_MS, agent, task};
     use crate::store::Snapshot;
 
@@ -210,29 +225,125 @@ mod tests {
         let mut j9 = task(9, None, Some(1), None, TaskState::Done);
         j9.ended_time = Some(1);
         s.tasks.insert(9, j9.clone());
-        assert_eq!(watch_ids(&s, Caller(Some(1)), &Watch::MyLayer), [1, 5, 9]);
         assert_eq!(
-            watch_ids(&s, Caller(Some(2)), &Watch::MyLayer),
+            watch_ids(&s, Caller(Some(1)), &Watch::MyLayer).expect("都在范围内"),
+            [1, 5, 9]
+        );
+        assert_eq!(
+            watch_ids(&s, Caller(Some(2)), &Watch::MyLayer).expect("都在范围内"),
             [6],
             "r2 的上一级是 r1，j5 不在它这一层"
         );
         assert_eq!(
-            watch_ids(&s, Caller(None), &Watch::MyLayer),
+            watch_ids(&s, Caller(None), &Watch::MyLayer).expect("操作者看整本账"),
             [1, 5, 6, 9],
             "操作者看整本账"
         );
         j9.collected_time = Some(2);
         s.tasks.insert(9, j9);
         assert_eq!(
-            watch_ids(&s, Caller(Some(1)), &Watch::MyLayer),
+            watch_ids(&s, Caller(Some(1)), &Watch::MyLayer).expect("都在范围内"),
             [1, 5],
             "取走的结果不再出现"
         );
-        assert_eq!(watch_ids(&s, Caller(Some(1)), &Watch::Under(5)), [6]);
+        // j6 在经手人 r2 的范围里：主控等 j5 的子树剔除它，经手人照常看见。
         assert_eq!(
-            watch_ids(&s, Caller(Some(1)), &Watch::Ids(vec![6, 9])),
-            [6, 9],
+            watch_ids(&s, Caller(Some(1)), &Watch::Under(5)).expect("子树根存在"),
+            [] as [Id; 0]
+        );
+        assert_eq!(
+            watch_ids(&s, Caller(Some(2)), &Watch::Under(5)).expect("都在范围内"),
+            [6]
+        );
+        assert_eq!(
+            watch_ids(&s, Caller(Some(1)), &Watch::Ids(vec![9])).expect("都在范围内"),
+            [9],
             "点名的任务哪怕取走了也报"
+        );
+    }
+
+    #[test]
+    fn the_default_watch_follows_the_superior_so_the_taker_sees_the_subtree() {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(1, agent(1, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), None));
+        s.agents
+            .insert(3, agent(3, AgentOrigin::Created, Some(2), None));
+        s.agents
+            .insert(9, agent(9, AgentOrigin::Created, Some(1), None));
+        // j5 丢了以后重派给 r9：排队中、第 2 次尝试，派发时子树就交了出去
+        // （flow 的裁定）。它的上级还是创建者 r1，r9 是接手者、不是创建者。
+        s.tasks
+            .insert(5, task(5, None, Some(1), Some(9), TaskState::Queued));
+        s.tasks.get_mut(&5).unwrap().attempt = 2;
+        // j6 是 r2 建在 j5 之下的子任务，派给 r3 干着：上级是接手的 r9，
+        // 创建者是 r2——「上级是我的任务」它只落进 r9 的默认范围。
+        s.tasks
+            .insert(6, task(6, Some(5), Some(2), Some(3), TaskState::Running));
+        assert_eq!(
+            watch_ids(&s, Caller(Some(9)), &Watch::MyLayer).expect("都在范围内"),
+            [6],
+            "接手者是子树任务的上级：默认等待看得见子树"
+        );
+        assert_eq!(
+            watch_ids(&s, Caller(Some(2)), &Watch::MyLayer).expect("都在范围内"),
+            [] as [Id; 0],
+            "上级不再是它：创建过也不再算自己这一层"
+        );
+        assert_eq!(
+            watch_ids(&s, Caller(Some(1)), &Watch::MyLayer).expect("都在范围内"),
+            [5],
+            "重派的根任务上级还是原创建者"
+        );
+    }
+
+    #[test]
+    fn a_watch_only_reports_what_the_caller_can_see() {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(1, agent(1, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), None));
+        s.agents
+            .insert(3, agent(3, AgentOrigin::Created, Some(2), None));
+        s.agents
+            .insert(9, agent(9, AgentOrigin::Created, Some(1), None));
+        // j5 派给 r2 干着，j6 是 r2 建在 j5 之下的子任务，派给 r3。
+        s.tasks
+            .insert(5, task(5, None, Some(1), Some(2), TaskState::Running));
+        s.tasks
+            .insert(6, task(6, Some(5), Some(2), Some(3), TaskState::Running));
+        // 经手人照常看见整棵子树。
+        assert_eq!(
+            watch_ids(&s, Caller(Some(2)), &Watch::Under(5)).expect("都在范围内"),
+            [6]
+        );
+        // 范围外的外人看子树：兜底剔除，什么都不报。
+        assert_eq!(
+            watch_ids(&s, Caller(Some(9)), &Watch::Under(5)).expect("子树根存在"),
+            [] as [Id; 0]
+        );
+        // 操作者看整本账，点名照常。
+        assert_eq!(
+            watch_ids(&s, Caller(None), &Watch::Ids(vec![6])).expect("操作者看整本账"),
+            [6]
+        );
+        // 点名的任务不在账上，整条当不存在。
+        assert!(matches!(
+            watch_ids(&s, Caller(Some(1)), &Watch::Ids(vec![42])),
+            Err(Error::NotFound(_))
+        ));
+        // 点名的任务在范围之外，也当不存在——和 `task get` 一个口径。
+        assert!(matches!(
+            watch_ids(&s, Caller(Some(3)), &Watch::Ids(vec![5])),
+            Err(Error::NotFound(_))
+        ));
+        // 操作者点名谁都不受限。
+        assert_eq!(
+            watch_ids(&s, Caller(None), &Watch::Ids(vec![5, 6])).expect("操作者看整本账"),
+            [5, 6]
         );
     }
 }

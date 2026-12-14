@@ -39,7 +39,7 @@
 
 ## `start`
 
-总线让插件拉起一个 Agent。`params.env` 是调用方运行时的变量，原样交给插件，插件要用哪个自己挑。`cwd` 必须有，由主控指定。
+总线让插件拉起一个 Agent。`params.env` 是调用方环境里各插件声明的变量，原样交给插件，插件要用哪个自己挑。`cwd` 必须有，由主控指定。回答可以带 `extra`，是插件自己定义的扩展信息，总线不解读，原样记进 Agent 记录。
 
 | 字段 | 说明 |
 |---|---|
@@ -47,11 +47,12 @@
 | `params.kind` | 种类名 |
 | `params.name` | 给人看的名字 |
 | `params.cwd` | 工作目录 |
-| `params.env` | 调用方运行时的变量 |
+| `params.env` | 调用方环境里各插件声明的变量 |
+| `ok.extra` | 插件自己定义的扩展信息，可省；总线原样记进 Agent 记录 |
 
 ```json
 {"id":2,"method":"start","params":{"instance":"r2","kind":"mf-glm","name":"reviewer","cwd":"/repo","env":{"HC_TERMINAL_ID":"t8m"}}}
-{"id":2,"ok":{"runtime_id":"t8q"}}
+{"id":2,"ok":{"runtime_id":"t8q","extra":{"tool":"mf","command":"mf -m glm-5.4","params":{"start":["--no-notify"]}}}}
 ```
 
 ## `deliver`

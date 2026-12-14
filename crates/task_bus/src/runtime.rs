@@ -226,7 +226,8 @@ impl Core {
             kind: kind.name.clone(),
             name: agent.name.clone(),
             cwd: p.cwd.clone(),
-            env: BTreeMap::new(),
+            // 调用方随请求带来的运行时变量，原样交给插件，要用哪个它自己挑。
+            env: p.caller.caller.clone(),
         })
         .map_err(|error| Error::Io(format!("start 的参数编不出来：{error}")))?;
         match self.plugins.call(&plugin, "start", params).await {
@@ -239,6 +240,11 @@ impl Core {
                         hint: String::new(),
                     }
                 })?;
+                agent.extra_info = if ok.extra.is_null() {
+                    None
+                } else {
+                    Some(ok.extra.clone())
+                };
                 agent.runtime_id = Some(ok.runtime_id);
                 agent.state = AgentState::Idle;
                 agent.update_time = now_ms();

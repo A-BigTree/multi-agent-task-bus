@@ -253,6 +253,18 @@ pub fn deliver_count(s: &Session) -> usize {
     delivered(s).len()
 }
 
+/// 假插件 `starts.jsonl` 里记下的每一次拉起，按行解析。
+pub fn starts(s: &Session) -> Vec<Value> {
+    s.read("starts.jsonl")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("starts.jsonl 里有读不懂的一行（{error}）：{line}"))
+        })
+        .collect()
+}
+
 /// 写好配置，把 `t1` 和 `t2` 写进名单，以 `t1` 的身份建一个执行 Agent
 /// （`bus agent create echo --cwd /repo --name worker`），返回它的编号和
 /// 运行时 ID（`"r2"`、`"t2"`）；之后 `s` 的身份留在 `t1`。

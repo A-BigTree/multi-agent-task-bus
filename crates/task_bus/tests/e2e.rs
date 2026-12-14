@@ -151,6 +151,23 @@ fn creating_an_agent_records_the_mapping_the_plugin_reports() {
 }
 
 #[test]
+fn start_carries_the_caller_vars_and_the_plugin_may_report_extra() {
+    let mut s = Session::new();
+    let (_r2, _) = master_and_worker(&mut s, "ok");
+    assert_eq!(
+        starts(&s),
+        vec![json!({"instance": "r2", "env": {"HC_TERMINAL_ID": "t1"}})]
+    );
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"])[1]["extra"],
+        json!({"tool": "echo", "from": "fake"})
+    );
+    s.as_terminal(None);
+    s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    assert_eq!(starts(&s)[1]["env"], json!({}), "操作者没有运行时变量");
+}
+
+#[test]
 fn cwd_is_required_and_an_unknown_kind_is_not_found() {
     let mut s = Session::new();
     s.config("ok");

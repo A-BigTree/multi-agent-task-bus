@@ -221,13 +221,17 @@ fn identify(params: &Value) -> Value {
     }
 }
 
-/// 实例编号 `r<n>` 换成运行时 `t<n>`，并把运行时记进 `started`。
+/// 实例编号 `r<n>` 换成运行时 `t<n>`，把运行时记进 `started`，再把
+/// `{"instance": …, "env": …}` 追加进 `starts.jsonl` 备查；回答带一份
+/// 插件自己定义的 `extra`，总线原样记进 Agent 记录。
 fn start(params: &Value) -> Value {
     let instance = params["instance"].as_str().unwrap_or_default();
     let number = instance.strip_prefix('r').unwrap_or(instance);
     let runtime_id = format!("t{number}");
     append_state("started", &runtime_id);
-    json!({"runtime_id": runtime_id})
+    let line = json!({"instance": params["instance"], "env": params["env"]});
+    append_state("starts.jsonl", &line.to_string());
+    json!({"runtime_id": runtime_id, "extra": {"tool": "echo", "from": "fake"}})
 }
 
 /// 把 `{"instance": …, "text": …}` 追加进 `delivered.jsonl`。

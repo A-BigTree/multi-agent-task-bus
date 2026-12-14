@@ -5,22 +5,25 @@
 //! （写完就冲）。读不懂的行记一条日志跳过；输入结束（EOF）就退出。
 //! 协议类型在 [`proto`]，设置解析在 [`settings`]；跑 `hc` 的那一层在
 //! [`hc`]，终端记录的解析在 [`record`]，名字消毒在 [`name`]，就绪判定
-//! 在 [`ready`]。
+//! 在 [`ready`]，插件状态和各请求的活儿在 [`ops`]。
 
 pub mod hc;
 pub mod name;
+pub mod ops;
 pub mod proto;
 pub mod ready;
 pub mod record;
 pub mod settings;
+
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use proto::{
-    Detect, Failure, HelloOk, HelloParams, ID_ENV, Kind, Notification, PROTOCOL, RUNTIME,
-    RegisterParams, Reply, Request,
+    Detect, Failure, HelloOk, HelloParams, ID_ENV, IdentifyParams, Kind, Notification, PROTOCOL,
+    RUNTIME, RegisterParams, Reply, Request, StartParams,
 };
 use settings::Settings;
 
@@ -44,13 +47,16 @@ async fn event_loop() -> i32 {
     // 通道不设上限：回复都是小 JSON，写任务边收边冲，不必让处理任务等它。
     let (tx, rx) = mpsc::unbounded_channel();
     let writer = tokio::spawn(writer_task(rx));
+    // 插件状态：hello 握手成功后建一次，每个请求任务拿一份 Arc 快照用。
+    // 锁只在取放这一瞬，不跨 await。
+    let state: Arc<Mutex<Option<Arc<ops::State>>>> = Arc::new(Mutex::new(None));
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     loop {
         match stdin.next_line().await {
             Ok(Some(line)) => match proto::decode(&line) {
                 Ok(request) => {
                     // 每条请求一个任务：一个答得慢不挡后面的行。
-                    tokio::spawn(handle(request, tx.clone()));
+                    tokio::spawn(handle(request, tx.clone(), Arc::clone(&state)));
                 }
                 Err(failure) => {
                     // 读不懂的行记一条日志跳过，连接不断。
@@ -87,17 +93,47 @@ async fn writer_task(mut rx: mpsc::UnboundedReceiver<String>) {
 
 /// 处理一条请求，把回复（和 `hello` 紧跟着的那条 `register` 通知）交给
 /// 写任务。写任务不在了（总线断了管道）就只当这条回复丢掉。
-async fn handle(request: Request, tx: mpsc::UnboundedSender<String>) {
-    // 这一版只实现 hello，别的方法一律 unknown_method。
-    if request.method != "hello" {
-        let failure = Failure::new(
-            "unknown_method",
-            format!("这个插件不认得方法 {}", request.method),
-            "这一版只实现 hello 握手",
-        );
-        send_reply(&tx, request.id, Err(failure));
-        return;
+async fn handle(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
+    match request.method.as_str() {
+        "hello" => hello(request, tx, state).await,
+        "identify" => handle_identify(request, tx, state).await,
+        "start" => handle_start(request, tx, state).await,
+        _ => {
+            let failure = Failure::new(
+                "unknown_method",
+                format!("这个插件不认得方法 {}", request.method),
+                "这一版实现 hello、identify、start",
+            );
+            send_reply(&tx, request.id, Err(failure));
+        }
     }
+}
+
+/// 读一份插件状态的快照：握手成功后有值。锁只在取的这一瞬，不跨 await。
+fn plugin_state(state: &Mutex<Option<Arc<ops::State>>>) -> Option<Arc<ops::State>> {
+    state.lock().expect("插件状态锁不上").clone()
+}
+
+/// 没握手就来请求的错误：总线按协议先 hello，落到这边就是乱序了。
+fn not_ready(method: &str) -> Failure {
+    Failure::new(
+        "not_ready",
+        format!("{method} 来得太早：插件还没握手成功"),
+        "先发 hello 握手",
+    )
+}
+
+/// `hello`：解设置、把插件状态存下来（后面的请求全用它），回握手并
+/// 紧跟着报一遍种类表。状态一定在回复之前就位，总线收到回复才发下一条。
+async fn hello(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
     let hello: HelloParams = match serde_json::from_value(request.params) {
         Ok(hello) => hello,
         Err(error) => {
@@ -130,13 +166,8 @@ async fn handle(request: Request, tx: mpsc::UnboundedSender<String>) {
             env: Vec::new(),
         },
     };
-    send_reply(
-        &tx,
-        request.id,
-        Ok(serde_json::to_value(ok).expect("HelloOk 总能变成 JSON")),
-    );
-    // 紧跟着发一条 register：种类来自设置里的 agent 表，
-    // name/summary/command 原样报上去。
+    // 把插件状态存起来：设置加上按设置拼的 `hc` 入口。
+    // register 的种类来自设置里的 agent 表，name/summary/command 原样报上去。
     let kinds = settings
         .agent
         .iter()
@@ -146,6 +177,12 @@ async fn handle(request: Request, tx: mpsc::UnboundedSender<String>) {
             command: kind.command.clone(),
         })
         .collect();
+    *state.lock().expect("插件状态锁不上") = Some(Arc::new(ops::State::new(settings)));
+    send_reply(
+        &tx,
+        request.id,
+        Ok(serde_json::to_value(ok).expect("HelloOk 总能变成 JSON")),
+    );
     send_notice(
         &tx,
         &Notification {
@@ -154,6 +191,66 @@ async fn handle(request: Request, tx: mpsc::UnboundedSender<String>) {
                 .expect("RegisterParams 总能变成 JSON"),
         },
     );
+}
+
+/// `identify`：要插件状态（没握手回 `not_ready`），解参数交给
+/// [`ops::identify`]，回答或错误原样回给总线。
+async fn handle_identify(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
+    let Some(state) = plugin_state(&state) else {
+        send_reply(&tx, request.id, Err(not_ready(&request.method)));
+        return;
+    };
+    let params: IdentifyParams = match serde_json::from_value(request.params) {
+        Ok(params) => params,
+        Err(error) => {
+            send_reply(
+                &tx,
+                request.id,
+                Err(Failure::new(
+                    "invalid_params",
+                    format!("identify 的参数不对：{error}"),
+                    "",
+                )),
+            );
+            return;
+        }
+    };
+    send_reply(&tx, request.id, ops::identify(&state, params).await);
+}
+
+/// `start`：同 `identify` 的路数，回答是 [`StartOk`]，在这里统一变成 JSON。
+async fn handle_start(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
+    let Some(state) = plugin_state(&state) else {
+        send_reply(&tx, request.id, Err(not_ready(&request.method)));
+        return;
+    };
+    let params: StartParams = match serde_json::from_value(request.params) {
+        Ok(params) => params,
+        Err(error) => {
+            send_reply(
+                &tx,
+                request.id,
+                Err(Failure::new(
+                    "invalid_params",
+                    format!("start 的参数不对：{error}"),
+                    "",
+                )),
+            );
+            return;
+        }
+    };
+    let outcome = ops::start(&state, params)
+        .await
+        .map(|ok| serde_json::to_value(ok).expect("StartOk 总能变成 JSON"));
+    send_reply(&tx, request.id, outcome);
 }
 
 /// 把一条回复交给写任务。

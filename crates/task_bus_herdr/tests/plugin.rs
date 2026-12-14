@@ -1,6 +1,7 @@
 mod common;
 use common::*;
-// 后面的任务会往这个文件加用到 `Value` 的测试；这一版先压住未使用告警。
+// `json!` 已有用上；`Value` 还没有测试直接用到（类型名只出现在 use 行），
+// 后续任务用上后把这个 allow 删掉。
 #[allow(unused_imports)]
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -36,10 +37,11 @@ fn a_broken_config_fails_the_handshake_and_rubbish_is_ignored() {
         p.call("bogus", json!({})).unwrap_err()["kind"],
         "unknown_method"
     );
+    // hello 失败了，插件没有状态：identify 不干活，回 not_ready。
     assert_eq!(
         p.call("identify", json!({})).unwrap_err()["kind"],
-        "unknown_method",
-        "后面的任务才实现"
+        "not_ready",
+        "没握上手的插件不认领"
     );
 }
 
@@ -131,6 +133,100 @@ fn fake_hc_runs_an_agent_trims_ls_and_enforces_name_and_blocked() {
     assert_eq!(f.hc_json(&["kill", "--json", &addr])["state"], "finished");
     assert_eq!(f.hc_json(&["rm", "--json", &addr])["removed"], addr);
     assert_eq!(f.hc_err(&["get", "--json", &addr])["kind"], "not_found");
+}
+
+#[test]
+fn identify_claims_configured_agents_and_ignores_shells_and_finished() {
+    let f = Fixture::new();
+    f.seed_terminal(
+        "t1",
+        Some("lead"),
+        &["mf", "-m", "glm-5.4"],
+        "/repo",
+        Some("idle"),
+        true,
+    );
+    f.seed_terminal("t2", None, &["/bin/zsh"], "/repo", None, true);
+    f.seed_terminal("t3", None, &["mf", "-m", "glm-5.4"], "/repo", None, false);
+    let mut p = f.plugin();
+    p.hello(&f.herdr_config_with(&[("mf-glm", &["mf", "-m", "glm-5.4"])]))
+        .unwrap();
+    let ok = p
+        .call("identify", json!({"env": {"HC_TERMINAL_ID": "t1"}}))
+        .unwrap();
+    assert_eq!(
+        (
+            ok["runtime_id"].as_str().unwrap(),
+            ok["name"].as_str().unwrap(),
+            ok["cwd"].as_str().unwrap()
+        ),
+        ("t1", "lead", "/repo")
+    );
+    assert_eq!(
+        (
+            ok["extra"]["tool"].as_str().unwrap(),
+            ok["extra"]["command"].as_str().unwrap()
+        ),
+        ("mf", "mf -m glm-5.4")
+    );
+    assert_eq!(
+        p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t2"}}))
+            .unwrap()["none"],
+        true,
+        "zsh 不是 Agent"
+    );
+    assert_eq!(
+        p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t3"}}))
+            .unwrap()["none"],
+        true,
+        "已结束的不认领"
+    );
+    assert_eq!(
+        p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t99"}}))
+            .unwrap()["none"],
+        true,
+        "不存在的不认领"
+    );
+    assert_eq!(
+        p.call("identify", json!({"env": {}})).unwrap()["none"],
+        true
+    );
+}
+
+#[test]
+fn start_passes_label_cwd_native_params_and_survives_name_collisions_and_cjk_names() {
+    let f = Fixture::new();
+    let mut p = f.plugin_with_env(&[("HC_TERMINAL_ID", "t1")]);
+    p.hello(&f.herdr_config_worker()).unwrap();
+    // 第一次用正常名字
+    let r2 = p.call("start", json!({"instance": "r2", "kind": "worker", "name": "worker", "cwd": f.root_str(), "env": {}})).unwrap();
+    let t2 = r2["runtime_id"].as_str().unwrap().to_owned();
+    assert_eq!(r2["extra"]["params"], json!(["--no-notify"]));
+    let rec = f.hc_json(&["get", "--json", &t2]);
+    assert_eq!(
+        (
+            rec["labels"]["task-bus"].as_str().unwrap(),
+            rec["parent"].as_str().unwrap(),
+            rec["notify"].as_bool().unwrap()
+        ),
+        ("r2", "t1", false),
+        "原样继承环境挂在 t1 下，且带上了 --no-notify"
+    );
+    // 同名第二个（Review Focus #1）：遇到 name_taken 去掉名字重试
+    let r3 = p.call("start", json!({"instance": "r3", "kind": "worker", "name": "worker", "cwd": f.root_str(), "env": {}})).unwrap();
+    assert_ne!(r3["runtime_id"], t2);
+    // 中文名字（Review Focus #1）：消毒为空，不带 --name 也能拉起
+    let r4 = p.call("start", json!({"instance": "r4", "kind": "worker", "name": "审阅者", "cwd": f.root_str(), "env": {}})).unwrap();
+    assert!(r4["runtime_id"].is_string());
+    // 未知种类
+    assert_eq!(
+        p.call(
+            "start",
+            json!({"instance": "r5", "kind": "nope", "name": "x", "cwd": f.root_str(), "env": {}})
+        )
+        .unwrap_err()["kind"],
+        "not_found"
+    );
 }
 
 #[test]

@@ -487,7 +487,6 @@ fn cmd_send(dir: &Path, args: &[&str]) {
     {
         thread::sleep(Duration::from_millis(ms));
     }
-    let reported;
     {
         // 临界区：校验 + 投递 + 记账，一次做完。
         let _guard = lock_state(dir);
@@ -524,28 +523,40 @@ fn cmd_send(dir: &Path, args: &[&str]) {
             &dir.join("sent.jsonl"),
             &json!({"terminal": addr, "text": text}).to_string(),
         );
-        reported = rec["reported"].as_bool().unwrap_or(false);
     }
-    // started 判定：上报过的终端看它「进没进 working 或 turn 推进过」——
-    // 基线从零算（不看送达那一刻的快照）：busy-then-idle 这类终端送达时
-    // 已经干完一轮活（turn 已推进），插件这边要的是「它确实动过」。
-    let started = if !reported {
-        None
-    } else {
+    // started 判定：给 Agent 一段观察窗（`FAKE_HC_STARTED_MS`，缺省
+    // 1200ms），窗口结束时才下结论——不看送达那一刻的快照。刚拉起的终端
+    // 报状态要几十毫秒，送达经常赶在 OSC 前头，进门就采样 `reported` 会把
+    // 「窗内才报上来、其实始终没动」的终端（启动即 blocked 的）误判成
+    // 「无从判定」。窗内进了 `working` 或 turn 推进过 → `true`；一条
+    // OSC 都没报过 → `null`（silent 一族的送达靠这个算送到）；报过
+    // （何时报的都算）却始终没动（blocked、deaf）→ `false`。
+    let started = {
         let deadline = Instant::now() + Duration::from_millis(env_ms("FAKE_HC_STARTED_MS", 1200));
-        let working = loop {
+        let mut working = false;
+        loop {
             let seen = read_state(dir).get(addr).is_some_and(|rec| {
                 rec["status"]["state"] == "working" || rec["turn"].as_u64().unwrap_or(0) > 0
             });
             if seen {
-                break true;
+                working = true;
+                break;
             }
             if Instant::now() >= deadline {
-                break false;
+                break;
             }
             thread::sleep(Duration::from_millis(20));
-        };
-        Some(working)
+        }
+        let reported = read_state(dir)
+            .get(addr)
+            .is_some_and(|rec| rec["reported"].as_bool().unwrap_or(false));
+        if working {
+            Some(true)
+        } else if reported {
+            Some(false)
+        } else {
+            None
+        }
     };
     // 最终的 status/turn 按返回那一刻的记录报。
     let rec = read_state(dir).get(addr).cloned();

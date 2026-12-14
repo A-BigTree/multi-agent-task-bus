@@ -35,6 +35,12 @@ path = "tests/fake_hc.rs"
 name = "plugin"
 path = "tests/plugin.rs"
 
+# 端到端（一）：真 `bus` 二进制 + 真插件 + PATH 软链的假 `hc` + 真
+# `fake_agent` 子进程，验证之前各自单独测过的每一环接起来仍然成立。
+[[test]]
+name = "e2e"
+path = "tests/e2e.rs"
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

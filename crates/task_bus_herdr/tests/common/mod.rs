@@ -17,6 +17,9 @@ use tempfile::TempDir;
 
 /// 一个插件进程：写入端、读线程送来的通道、下一个 id，外加等通知时
 /// 顺手收下的回答（按 `id` 存着，下次 [`Plugin::reply`] 先查存货）。
+// 只在 plugin 测试目标里直接开插件进程；e2e 目标全走 `bus`，用不到这些，
+// 按夹具的同一做法压住告警。
+#[allow(dead_code)]
 pub struct Plugin {
     /// 插件的 `HOME` 指到的临时目录；留着别删，进程可能还要写文件。
     _home: TempDir,
@@ -34,6 +37,7 @@ pub struct Plugin {
     notifications: Vec<Value>,
 }
 
+#[allow(dead_code)]
 impl Plugin {
     /// 运行 `bus-plugin-herdr`：环境只有 `PATH`、`HOME`（临时目录）加上
     /// 传入的 `env`；stdin、stdout 接管道，stderr 原样透传（日志直接
@@ -451,6 +455,44 @@ impl Fixture {
             ("exit_soon", &[exe, "exit-soon", dir.as_str()]),
             ("lurk", &[exe, "lurk", dir.as_str()]),
         ])
+    }
+
+    /// 把 herdr-core 插件写进总线的 `config.toml`（`<TASK_BUS_HOME>/config/`）：
+    /// `command` 指到本仓库的插件二进制、`detect = "HC_TERMINAL_ID"`、八种
+    /// Agent 齐备（kind 名是测试引用的名字，模式名的映射只在这里）、
+    /// `params.start = ["--no-notify"]`；`extra_bus_toml` 原样接在文件末尾。
+    /// 得在第一次 `bus` 调用之前调——常驻进程只在启动时读一次配置。
+    pub fn write_herdr_config(&self, extra_bus_toml: &str) {
+        // TOML 基本字符串和 JSON 字符串用同一套转义，借用 serde_json 生成。
+        let quote = |text: &str| serde_json::to_string(text).expect("字符串转不成 TOML 字面量");
+        let exe = env!("CARGO_BIN_EXE_fake_agent");
+        let dir = self.agent_dir_str();
+        let kinds = [
+            ("master", "master"),
+            ("worker", "worker"),
+            ("silent", "silent"),
+            ("blocked", "blocked"),
+            ("deaf", "deaf"),
+            ("busy", "busy-then-idle"),
+            ("exit_soon", "exit-soon"),
+            ("lurk", "lurk"),
+        ];
+        let mut text = format!(
+            "[plugin.herdr-core]\ncommand = [{}]\ndetect = \"HC_TERMINAL_ID\"\nhc = \"hc\"\nready_timeout = 5\n",
+            quote(env!("CARGO_BIN_EXE_bus-plugin-herdr"))
+        );
+        for (kind, mode) in kinds {
+            text.push_str(&format!(
+                "\n[plugin.herdr-core.agent.{kind}]\nsummary = {}\ncommand = [{}, {}, {}]\n",
+                quote(&format!("假 Agent：{kind}")),
+                quote(exe),
+                quote(mode),
+                quote(&dir),
+            ));
+        }
+        text.push_str("\n[plugin.herdr-core.params]\nstart = [\"--no-notify\"]\n");
+        text.push_str(extra_bus_toml);
+        fs::write(self.home.join("config").join("config.toml"), text).expect("写不了 config.toml");
     }
 
     /// 直接往 state.json 塞一条外部终端（无 holder、无 pid、labels 空、

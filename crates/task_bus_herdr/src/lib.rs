@@ -3,9 +3,15 @@
 //! 入口是 [`run`]：从标准输入一行一条读总线的请求，每条请求起一个
 //! tokio 任务处理，回复序列化成一行 JSON、经通道交给一个单独的写任务
 //! （写完就冲）。读不懂的行记一条日志跳过；输入结束（EOF）就退出。
-//! 协议类型在 [`proto`]，设置解析在 [`settings`]。
+//! 协议类型在 [`proto`]，设置解析在 [`settings`]；跑 `hc` 的那一层在
+//! [`hc`]，终端记录的解析在 [`record`]，名字消毒在 [`name`]，就绪判定
+//! 在 [`ready`]。
 
+pub mod hc;
+pub mod name;
 pub mod proto;
+pub mod ready;
+pub mod record;
 pub mod settings;
 
 use serde_json::Value;

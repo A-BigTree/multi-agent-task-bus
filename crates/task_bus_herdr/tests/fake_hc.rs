@@ -1,8 +1,8 @@
 //! 假 `hc`：真 `hc 0.1.22` 的测试替身，只依赖 `std` 和 `serde_json`。
 //!
-//! 支持 `get`/`run`/`send`/`kill`/`rm`/`ls` 六个子命令和一个隐藏模式
-//! `--hold <addr>`（由 `run --bg` 脱离拉起的 holder 进程，真正 spawn 目标
-//! 命令、解析 OSC 7501 上报、泵消息文件）。输出形状照真 `hc`（见
+//! 支持 `get`/`run`/`send`/`kill`/`rm`/`ls`/`events` 七个子命令和一个隐藏
+//! 模式 `--hold <addr>`（由 `run --bg` 脱离拉起的 holder 进程，真正 spawn
+//! 目标命令、解析 OSC 7501 上报、泵消息文件）。输出形状照真 `hc`（见
 //! `src/record.rs` 夹具里的逐字段样例），任务 9–16 的所有测试都经它驱动。
 //!
 //! 状态全部放在环境变量 `FAKE_HC_DIR` 指的目录里：
@@ -14,16 +14,18 @@
 //!   `{"argv": …, "caller": …}`。
 //! - `sent.jsonl`：每次 `send` 成功投递追加一行 `{"terminal", "text"}`。
 //! - `events.jsonl`：事实变化追加一行 `{"seq", "type", "terminal", "data"}`
-//!   （任务 11 的 `events` 子命令读它）。
+//!   （`events` 子命令把它包成 jsonrpc 通知推出去）。
 //!
 //! 控制文件（测试往 `FAKE_HC_DIR` 里塞，替身照办）：
 //! - `delay-run-ms`：`run` 先睡对应毫秒，睡完才建终端；
 //! - `delay-send-ms`：`send` 先睡对应毫秒再投递；
-//! - `fail-run`：`run` 把文件内容原样打到 stderr、退出码 1。
+//! - `fail-run`：`run` 把文件内容原样打到 stderr、退出码 1；
+//! - `drop-events`：存在期间，正在跑的 `events` 进程退出 1，新起的打完
+//!   快照也退出 1（任务 12 确定性地测自动重连）。
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,7 +58,7 @@ fn main() {
         Some("kill") => cmd_kill(&dir, &args[1..]),
         Some("rm") => cmd_rm(&dir, &args[1..]),
         Some("ls") => cmd_ls(&dir, &args[1..]),
-        // `events` 是任务 11 的事，这一版落到未知子命令的 usage 错误里。
+        Some("events") => cmd_events(&dir, &args[1..]),
         other => die_usage(&format!("unknown subcommand {other:?}")),
     }
 }
@@ -138,6 +140,54 @@ fn append_event(dir: &Path, r#type: &str, terminal: &str, data: Value) {
 fn log_invocation(dir: &Path, argv: &[String], caller: Option<&str>) {
     let line = json!({"argv": argv, "caller": caller});
     append_jsonl(&dir.join("invocations.jsonl"), &line.to_string());
+}
+
+/// events.jsonl 的当前最大 seq：事件只能在 state.lock 的临界区里追加，
+/// 每条的 seq 就是写入时的非空行数，所以行数即最大号。
+fn events_seq(dir: &Path) -> u64 {
+    match fs::read_to_string(dir.join("events.jsonl")) {
+        Ok(text) => text.lines().filter(|line| !line.trim().is_empty()).count() as u64,
+        Err(_) => 0,
+    }
+}
+
+/// events.jsonl 当前的字节数（快照的分界线：之后的新增行从这里往后读）。
+fn events_len(dir: &Path) -> u64 {
+    fs::metadata(dir.join("events.jsonl"))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// 从 `offset` 往后读 events.jsonl 的新增行（文件只追加，追加式读）：
+/// 只吃完整行，最后半截留给下一轮，`offset` 推进到吃掉的字节数。文件
+/// 打不开或读不了就当没有新东西（替身不该为流水炸掉）。
+fn read_new_events(dir: &Path, offset: &mut u64) -> Vec<Value> {
+    let Ok(meta) = fs::metadata(dir.join("events.jsonl")) else {
+        return Vec::new();
+    };
+    if meta.len() <= *offset {
+        return Vec::new();
+    }
+    let Ok(mut file) = fs::File::open(dir.join("events.jsonl")) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let Some(end) = bytes.iter().rposition(|&byte| byte == b'\n') else {
+        return Vec::new(); // 一个完整行都还没有
+    };
+    let complete = &bytes[..=end];
+    *offset += complete.len() as u64;
+    complete
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +714,130 @@ fn cmd_ls(dir: &Path, args: &[&str]) {
     print_json(&json!({"terminals": terminals, "hidden_finished": hidden}));
 }
 
+/// `hc events [--json] [--terminal <t>] [--label k=v]…`：先打一行快照
+/// （订阅那一刻的完整终端记录，带 `labels`），之后流式推送事实变化——
+/// 真 `hc` 的形状：通知一行一个 `{"jsonrpc","method":"event","params"}`
+/// 信封，`params` 就是 events.jsonl 里那条裸事实。
+fn cmd_events(dir: &Path, args: &[&str]) {
+    // 过滤器：--terminal 精确匹配地址，--label 全部命中。事件透传只按
+    // terminal 筛（插件只用 --terminal，真实 hc 的订阅集合也是订阅时定
+    // 死的），--label 只裁快照。
+    let mut want_terminal: Option<String> = None;
+    let mut want_labels: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--json" | "--" => {} // 固定开关，收下不做事
+            "--terminal" => {
+                let Some(value) = args.get(i + 1).copied() else {
+                    fail_json("invalid_params", "--terminal needs a value", "", 1);
+                };
+                want_terminal = Some(value.to_owned());
+                i += 1;
+            }
+            other if other.starts_with("--terminal=") => {
+                want_terminal = Some(other.trim_start_matches("--terminal=").to_owned());
+            }
+            "--label" => {
+                let Some(value) = args.get(i + 1).copied() else {
+                    fail_json(
+                        "invalid_params",
+                        "--label needs a value",
+                        "pass labels as --label key=value",
+                        1,
+                    );
+                };
+                match value.split_once('=') {
+                    Some((key, val)) => want_labels.push((key.to_owned(), val.to_owned())),
+                    None => fail_json(
+                        "invalid_params",
+                        &format!("label \"{value}\" is not k=v"),
+                        "",
+                        1,
+                    ),
+                }
+                i += 1;
+            }
+            other if other.starts_with("--label=") => match other
+                .split_once('=')
+                .and_then(|(_, rest)| rest.split_once('='))
+            {
+                Some((key, val)) => want_labels.push((key.to_owned(), val.to_owned())),
+                None => fail_json(
+                    "invalid_params",
+                    &format!("label \"{other}\" is not k=v"),
+                    "",
+                    1,
+                ),
+            },
+            _ => {} // 不认识的开关和多余位置参数都放行
+        }
+        i += 1;
+    }
+    // 快照：持锁读状态和事件流水，两边的分界线一致——事件都在锁里追加，
+    // seq ≤ N 的事实此刻必然已全部落盘且字节都在 offset 之前；锁一放，
+    // 后续追加（seq > N）只会落在 offset 之后。快照里的记录、seq 和读
+    // 事件用的偏移量不会错位。
+    let (snapshot, mut offset) = {
+        let _guard = lock_state(dir);
+        if !dir.join("state.json").exists() {
+            std::process::exit(0); // 测试已经收摊
+        }
+        let state = read_state(dir);
+        let terminals: Vec<Value> = state
+            .values()
+            .filter(|rec| {
+                want_terminal
+                    .as_deref()
+                    .is_none_or(|addr| rec["address"].as_str() == Some(addr))
+            })
+            .filter(|rec| {
+                want_labels
+                    .iter()
+                    .all(|(key, val)| rec["labels"][key.as_str()].as_str() == Some(val.as_str()))
+            })
+            .map(full_record)
+            .collect();
+        let snapshot = json!({"seq": events_seq(dir), "terminals": terminals});
+        let offset = events_len(dir);
+        (snapshot, offset)
+    };
+    let snapshot_seq = snapshot["seq"].as_u64().unwrap_or(0);
+    // 快照打出去立刻冲；对端没了（写失败）就悄悄收场，退出 0。
+    if !emit_line(&snapshot.to_string()) {
+        std::process::exit(0);
+    }
+    // 控制文件 drop-events：存在就说明测试要掐断事件流，新起的进程打完
+    // 快照也退出 1（模拟 hc events 崩掉或 core 断开，供任务 12 测重连）。
+    if dir.join("drop-events").exists() {
+        std::process::exit(1);
+    }
+    // 流式推送：每 40ms 看一眼 events.jsonl 的新增行，把 seq 比快照新、
+    // terminal 命中过滤器的事件包进信封原样转发，写一行冲一行。
+    loop {
+        thread::sleep(Duration::from_millis(40));
+        if dir.join("drop-events").exists() {
+            std::process::exit(1); // 被掐了，立刻退场
+        }
+        if !dir.join("state.json").exists() {
+            std::process::exit(0); // 测试已经收摊
+        }
+        for event in read_new_events(dir, &mut offset) {
+            let hit = matches!(event["seq"].as_u64(), Some(seq) if seq > snapshot_seq)
+                && want_terminal
+                    .as_deref()
+                    .is_none_or(|addr| event["terminal"].as_str() == Some(addr));
+            if hit
+                && !emit_line(
+                    &json!({"jsonrpc": "2.0", "method": "event", "params": event}).to_string(),
+                )
+            {
+                std::process::exit(0); // 对端关了
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // holder：`fake_hc --hold <addr>`，由 run --bg 脱离拉起。
 // ---------------------------------------------------------------------------
@@ -997,6 +1171,15 @@ fn now_ms() -> u64 {
 /// 打一行 JSON 到 stdout（写失败只当对端没了，不炸）。
 fn print_json(value: &Value) {
     let _ = std::io::stdout().write_all(format!("{value}\n").as_bytes());
+}
+
+/// 往 stdout 写一行并立刻冲出去（events 的订阅者靠一行一行读 stdout 过
+/// 日子，不冲它就憋着）；对端没了（写失败）回 false，调用方按约定退场。
+fn emit_line(line: &str) -> bool {
+    let mut stdout = std::io::stdout();
+    stdout.write_all(line.as_bytes()).is_ok()
+        && stdout.write_all(b"\n").is_ok()
+        && stdout.flush().is_ok()
 }
 
 /// 按 hc 的错误约定往 stderr 打一行 `{"error":{…}}` 并退出。

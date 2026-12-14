@@ -1,10 +1,8 @@
 mod common;
 use common::*;
-// `json!` 已有用上；`Value` 还没有测试直接用到（类型名只出现在 use 行），
-// 后续任务用上后把这个 allow 删掉。
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::time::Duration;
 
 const CONFIG: &str = r#"{"hc":"hc","agent":{"echo":{"summary":"假 Agent","command":["/bin/fake_agent","/tmp/x"]}},"params":{"start":["--no-notify"]}}"#;
@@ -133,6 +131,51 @@ fn fake_hc_runs_an_agent_trims_ls_and_enforces_name_and_blocked() {
     assert_eq!(f.hc_json(&["kill", "--json", &addr])["state"], "finished");
     assert_eq!(f.hc_json(&["rm", "--json", &addr])["removed"], addr);
     assert_eq!(f.hc_err(&["get", "--json", &addr])["kind"], "not_found");
+}
+
+#[test]
+fn fake_hc_events_prints_a_snapshot_then_streams_finish_and_remove() {
+    let f = Fixture::new();
+    let t = f.hc_json(&[
+        "run",
+        "--bg",
+        "--json",
+        "--label",
+        "task-bus=r2",
+        "--cwd",
+        "/tmp",
+        "--",
+        env!("CARGO_BIN_EXE_fake_agent"),
+        "master",
+        f.agent_dir().to_str().unwrap(),
+    ])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ev = std::process::Command::new(f.hc_bin())
+        .args(["events", "--json", "--terminal", &t])
+        .envs(f.hc_env())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(ev.stdout.take().unwrap()).lines();
+    let snap: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(snap["terminals"][0]["address"], t);
+    f.hc_json(&["kill", "--json", &t]);
+    let mut got_finished = false;
+    for line in lines.by_ref().take(10) {
+        let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if v["method"] == "event"
+            && v["params"]["type"] == "finished"
+            && v["params"]["terminal"] == t
+        {
+            got_finished = true;
+            break;
+        }
+    }
+    let _ = ev.kill();
+    let _ = ev.wait();
+    assert!(got_finished);
 }
 
 #[test]

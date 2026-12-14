@@ -22,7 +22,7 @@ path = "src/main.rs"
 name = "fake_agent"
 path = "tests/fake_agent.rs"
 
-# 假 `hc`：真 `hc 0.1.22` 的替身（get/run/send/kill/rm/ls 和隐藏的 --hold）。
+# 假 `hc`：真 `hc 0.1.22` 的替身（get/run/send/kill/rm/ls/events 和隐藏的 --hold）。
 # 注册成 bin，夹具才能用 `CARGO_BIN_EXE_fake_hc` 拿到编译期的绝对路径去建
 # `bin/hc` 软链（CI 上测试二进制会被挪走，按目录找不成立）。
 [[bin]]

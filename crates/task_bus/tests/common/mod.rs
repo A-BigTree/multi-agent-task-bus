@@ -150,9 +150,6 @@ impl Session {
         )
     }
 
-    // 下面几个方法是夹具契约的一部分，后面任务的用例还会用到
-    // （`set_env` 眼下还没人用），先压住 dead_code。
-
     /// 设或清 `HC_TERMINAL_ID`。
     pub fn as_terminal(&mut self, id: Option<&str>) {
         match id {
@@ -161,7 +158,6 @@ impl Session {
         };
     }
 
-    #[allow(dead_code)]
     /// 往 `bus` 的环境里加一个变量。
     pub fn set_env(&mut self, key: &str, value: &str) {
         self.env.insert(key.into(), value.into());

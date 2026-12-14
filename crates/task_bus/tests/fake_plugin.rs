@@ -12,6 +12,12 @@
 //! - `gone-on-file`：和 `ok` 一样，另外每 100 毫秒看一眼状态目录里有没有
 //!   `gone-<运行时 ID>`，有就发一次 `gone`（实例编号、原因 `exited`），
 //!   然后把文件删掉。
+//! - `crash-once`：第一次启动时登记完就退出，留下记号文件；之后和 `ok` 一样。
+//! - `crash-after-start`：第一次收到 `start` 时先把实例记进 `started`，
+//!   然后不回话直接退出；被重新拉起后和 `ok` 一样。
+//! - `hang-start`、`hang-deliver`：对应的请求永远不回。
+//! - `noisy`：和 `ok` 一样，另外 `start` 回两次、再报一条实例编号 `r999`
+//!   的 `gone`；收到 `deliver` 时对真正的实例发两条一样的 `gone`。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -28,7 +34,8 @@ fn main() {
         std::process::exit(0);
     };
     match mode.as_str() {
-        "ok" | "bad-version" | "fail-start" | "blocked" | "swallow" | "gone-on-file" => {
+        "ok" | "bad-version" | "fail-start" | "blocked" | "swallow" | "gone-on-file"
+        | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver" | "noisy" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
             }
@@ -36,7 +43,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start、blocked、swallow、gone-on-file"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy"
             );
             std::process::exit(2);
         }
@@ -60,12 +67,36 @@ fn serve(mode: &str) {
         };
         let id = request["id"].as_u64().unwrap_or(0);
         let method = method.to_owned();
+        // hang-start、hang-deliver：请求收下，但永远不回，调用方等到超时。
+        if (mode == "hang-start" && method == "start")
+            || (mode == "hang-deliver" && method == "deliver")
+        {
+            continue;
+        }
         let reply = match handle(mode, &method, &request["params"]) {
             Ok(ok) => json!({"id": id, "ok": ok, "error": null}),
             Err(error) => json!({"id": id, "ok": null, "error": error}),
         };
         if write_line(&reply).is_err() {
             break;
+        }
+        // noisy：start 回两次（第二条找不到等它的人），再报一条不认识的实例没了。
+        if mode == "noisy" && method == "start" {
+            let _ = write_line(&reply);
+            let _ = write_line(&json!({
+                "method": "gone",
+                "params": {"instance": "r999", "reason": "exited"},
+            }));
+        }
+        // noisy：送完通知，对真正的实例发两条一样的 gone（第二条会被丢掉）。
+        if mode == "noisy" && method == "deliver" {
+            let instance = request["params"]["instance"].as_str().unwrap_or_default();
+            let gone = json!({
+                "method": "gone",
+                "params": {"instance": instance, "reason": "exited"},
+            });
+            let _ = write_line(&gone);
+            let _ = write_line(&gone);
         }
         if method == "hello" && !greeted {
             greeted = true;
@@ -77,6 +108,11 @@ fn serve(mode: &str) {
             });
             if write_line(&register).is_err() {
                 break;
+            }
+            // crash-once：第一次登记完就退出，留下记号；再被拉起就和 ok 一样。
+            if mode == "crash-once" && read_state("crashed-once").trim().is_empty() {
+                append_state("crashed-once", "1");
+                std::process::exit(0);
             }
         }
     }
@@ -129,7 +165,14 @@ fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
             if mode == "fail-start" {
                 Err(json!({"kind": "spawn_failed", "message": "起不来", "hint": ""}))
             } else {
-                Ok(start(params))
+                let ok = start(params);
+                // crash-after-start：实例记下了，回话不发了，进程直接退；
+                // 再被拉起就和 ok 一样。
+                if mode == "crash-after-start" && read_state("crashed-start").trim().is_empty() {
+                    append_state("crashed-start", "1");
+                    std::process::exit(0);
+                }
+                Ok(ok)
             }
         }
         "deliver" => {
@@ -185,10 +228,12 @@ fn stop(params: &Value) {
     append_state("stopped", instance);
 }
 
-/// `started` 里、不在 `stopped` 里的算活着。
+/// `started` 里、不在 `stopped` 里的算活着；名单（`agents`）里的终端也算——
+/// `identify` 认领的就是它们，对账时不能把它们报没了。
 fn probe(params: &Value) -> Value {
     let started = read_state("started");
     let stopped = read_state("stopped");
+    let agents = read_state("agents");
     let mut alive = Vec::new();
     let mut gone = Vec::new();
     for item in params["instances"].as_array().cloned().unwrap_or_default() {
@@ -198,8 +243,9 @@ fn probe(params: &Value) -> Value {
             _ => format!("t{}", instance.strip_prefix('r').unwrap_or(&instance)),
         };
         let in_started = started.lines().any(|line| line.trim() == runtime_id);
+        let in_roster = agents.lines().any(|line| line.trim() == runtime_id);
         let in_stopped = stopped.lines().any(|line| line.trim() == instance);
-        if in_started && !in_stopped {
+        if (in_started || in_roster) && !in_stopped {
             alive.push(json!({"instance": instance, "runtime_id": runtime_id}));
         } else {
             gone.push(Value::String(instance));

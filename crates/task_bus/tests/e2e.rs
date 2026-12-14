@@ -1005,3 +1005,101 @@ fn wait_cut_by_a_stopping_daemon_reports_unavailable() {
     assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(out.stderr.as_bytes()).contains("unavailable"));
 }
+
+#[test]
+fn a_crashed_plugin_is_restarted_and_its_agents_are_probed() {
+    let mut s = Session::new();
+    s.set_env("BUS_RESTART_MS", "200");
+    let (r2, _) = master_and_worker(&mut s, "crash-once");
+    wait_until("插件重启并登记", || {
+        s.json(&["server", "status"])["plugins"][0]["state"] == "ready"
+    });
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"])[1]["state"],
+        "idle",
+        "对账之后实例还在"
+    );
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("送达", || deliver_count(&s) == 1);
+}
+
+#[test]
+fn a_launch_cut_off_by_a_crash_is_resolved_by_probing() {
+    let mut s = Session::new();
+    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.config("crash-after-start");
+    std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
+    s.as_terminal(Some("t1"));
+    assert_eq!(
+        s.err(&["agent", "create", "echo", "--cwd", "/repo"]).1["kind"],
+        "unavailable"
+    );
+    assert_eq!(s.json(&["agent", "ls", "--json"])[1]["state"], "starting");
+    s.json(&["server", "stop"]);
+    s.config("ok");
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"])[1]["state"],
+        "idle",
+        "重启后按实例编号找到了它"
+    );
+    assert_eq!(s.json(&["agent", "ls", "--json"])[1]["runtime_id"], "t2");
+}
+
+#[test]
+fn a_launch_that_never_happened_leaves_a_gone_record() {
+    let mut s = Session::new();
+    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.config("hang-start");
+    std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
+    s.as_terminal(Some("t1"));
+    s.err(&["agent", "create", "echo", "--cwd", "/repo"]);
+    s.json(&["server", "stop"]);
+    s.config("ok");
+    assert_eq!(s.json(&["agent", "ls", "--json"])[1]["state"], "gone");
+}
+
+#[test]
+fn an_undelivered_task_is_delivered_again_after_a_restart() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "hang-deliver");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(deliver_count(&s), 0);
+    s.json(&["server", "stop"]);
+    s.config("ok");
+    s.json(&["server", "status"]);
+    wait_until("重启后补送", || deliver_count(&s) == 1);
+    assert_eq!(deliver_count(&s), 1, "只补送一次");
+}
+
+#[test]
+fn a_plugin_removed_from_the_config_makes_its_agents_gone() {
+    let mut s = Session::new();
+    master_and_worker(&mut s, "ok");
+    s.json(&["server", "stop"]);
+    std::fs::write(s.root().join("home/config/config.toml"), "").unwrap();
+    let a = s.json(&["agent", "ls", "--json"]);
+    assert_eq!(a.as_array().unwrap().last().unwrap()["state"], "gone");
+    assert_eq!(s.json(&["server", "status"])["plugins"], json!([]));
+}
+
+#[test]
+fn late_and_duplicate_messages_are_ignored() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "noisy");
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"]).as_array().unwrap().len(),
+        2,
+        "不认识的实例编号不产生记录"
+    );
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("任务丢失", || {
+        s.json(&["task", "get", "j1"])["state"] == "lost"
+    });
+    assert_eq!(
+        s.json(&["task", "add", "二", "--summary", "s2"])["id"],
+        "j2",
+        "之后的命令照常"
+    );
+    assert!(s.root().join("home/logs/bus.log").exists());
+}

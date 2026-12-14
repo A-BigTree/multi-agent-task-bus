@@ -2,7 +2,7 @@
 //!
 //! 分两层：[`ConnHandle`] 只管一条双向字节流上的请求和回复，不知道进程，
 //! 测试用 [`tokio::io::duplex`] 接一个假插件；[`Host`] 按配置把每个插件
-//! 拉起来、握手、标状态，进程退出时告诉别人。
+//! 拉起来、握手、标状态，进程退出时告诉别人，按退避把它重新拉起。
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
@@ -28,6 +28,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 默认的调用超时，环境变量 `BUS_PLUGIN_TIMEOUT_MS` 可以在启动时改小。
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 120_000;
+
+/// 重启退避的起点（毫秒），环境变量 `BUS_RESTART_MS` 可以在启动时改小。
+const DEFAULT_RESTART_MS: u64 = 1_000;
+
+/// 重启退避的天花板（毫秒）。
+const MAX_RESTART_MS: u64 = 60_000;
 
 /// 插件现在的处境。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +89,26 @@ fn call_timeout() -> Duration {
             .and_then(|text| text.parse().ok())
             .unwrap_or(DEFAULT_CALL_TIMEOUT_MS)
     }))
+}
+
+/// 重启退避的起点，环境变量 `BUS_RESTART_MS` 也只在第一次用到时读一次。
+fn restart_base() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("BUS_RESTART_MS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_RESTART_MS)
+    }))
+}
+
+/// 第 `restarts` 次重启要等多久：起点起步，每次翻倍，最长 60 秒。
+fn backoff(base: Duration, restarts: u32) -> Duration {
+    let base = base.as_millis() as u64;
+    Duration::from_millis(
+        base.saturating_mul(1u64 << restarts.min(6))
+            .min(MAX_RESTART_MS),
+    )
 }
 
 /// 一个还没等到回复的调用挂在表里的位置。
@@ -337,6 +363,8 @@ struct PluginEntry {
     detect: Option<Detect>,
     /// 和插件的连接；拉不起来或者握手失败就没有。
     conn: Option<ConnHandle>,
+    /// 到目前为止重启过几次：退避按它翻倍。
+    restarts: u32,
 }
 
 /// 所有插件的宿主。状态从进程退出到握手完成都在变，用锁包着，
@@ -348,6 +376,14 @@ pub struct Host {
 
 struct HostInner {
     plugins: Mutex<BTreeMap<String, PluginEntry>>,
+    /// 各插件的拉起配置：重启的时候要照着再拉一遍。
+    launches: BTreeMap<String, PluginConfig>,
+    /// 总线的根目录，重启时原样再给一遍。
+    root: PathBuf,
+    /// 插件日志的目录，重启时原样再给一遍。
+    log_dir: PathBuf,
+    /// 通知的出口，重启出来的进程发到同一个地方。
+    incoming: mpsc::UnboundedSender<Incoming>,
 }
 
 impl Host {
@@ -372,6 +408,7 @@ impl Host {
                         state: PluginState::Starting,
                         detect: None,
                         conn: None,
+                        restarts: 0,
                     },
                 )
             })
@@ -379,6 +416,10 @@ impl Host {
         let host = Host {
             inner: Arc::new(HostInner {
                 plugins: Mutex::new(plugins),
+                launches: config.plugin.clone(),
+                root: root.to_path_buf(),
+                log_dir: log_dir.to_path_buf(),
+                incoming: incoming.clone(),
             }),
         };
         for (name, plugin_config) in &config.plugin {
@@ -447,6 +488,47 @@ impl Host {
                 &format!("现在不可用，调不了 `{method}`"),
             )),
         }
+    }
+
+    /// 一次重启前要等多久：`BUS_RESTART_MS`（默认 1000）起步，这个插件每
+    /// 重启过一次就翻倍，最长 60 秒。
+    pub fn restart_delay(&self, plugin: &str) -> Duration {
+        let restarts = self
+            .inner
+            .plugins
+            .lock()
+            .expect("插件表的锁没被毒")
+            .get(plugin)
+            .map_or(0, |entry| entry.restarts);
+        backoff(restart_base(), restarts)
+    }
+
+    /// 把一个插件重新拉起来（重启流程用）：条目回到 `starting`，重新走一遍
+    /// 拉起和握手，退避的计数在这里加一。表里没有这个插件就不动。
+    /// 握手成不成是那条拉起任务的事；失败照旧标 `unavailable`，不无限重试。
+    pub fn relaunch(&self, plugin: &str) -> bool {
+        let Some(config) = self.inner.launches.get(plugin) else {
+            return false;
+        };
+        let launch = {
+            let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
+            let Some(entry) = plugins.get_mut(plugin) else {
+                return false;
+            };
+            entry.state = PluginState::Starting;
+            entry.conn = None;
+            entry.restarts = entry.restarts.saturating_add(1);
+            Launch {
+                name: plugin.to_owned(),
+                config: config.clone(),
+                root: self.inner.root.clone(),
+                log_dir: self.inner.log_dir.clone(),
+                inner: Arc::clone(&self.inner),
+                incoming: self.inner.incoming.clone(),
+            }
+        };
+        tokio::spawn(launch.run());
+        true
     }
 }
 
@@ -669,6 +751,19 @@ mod tests {
         assert!(
             decode_line(r#"{"id":42,"ok":{}}"#).is_ok(),
             "不认识的 id 只是找不到等待的人"
+        );
+    }
+
+    #[test]
+    fn restart_backoff_doubles_and_caps_at_a_minute() {
+        let base = Duration::from_millis(1_000);
+        assert_eq!(backoff(base, 0), base);
+        assert_eq!(backoff(base, 1), Duration::from_millis(2_000));
+        assert_eq!(backoff(base, 2), Duration::from_millis(4_000));
+        assert_eq!(
+            backoff(base, 30),
+            Duration::from_millis(60_000),
+            "翻倍翻到头是最长 60 秒"
         );
     }
 }

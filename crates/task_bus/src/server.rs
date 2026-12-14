@@ -24,6 +24,10 @@ use crate::runtime::Core;
 /// 等插件宿主稳定的上限，和插件握手的 10 秒兜底对齐。
 const HOST_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 稳定下来之后还得稳这么久才算数：刚 ready 就退出的插件，重启马上又要
+/// 走一轮，不该被当成稳了。
+const SETTLE_QUIET: Duration = Duration::from_millis(150);
+
 /// 起常驻进程；返回时套接字已经就位、插件宿主已经稳定。
 pub fn serve() -> io::Result<()> {
     let paths = Paths::from_env().map_err(|error| io::Error::other(error.to_string()))?;
@@ -71,12 +75,10 @@ async fn run(paths: Paths) -> io::Result<()> {
         Ok((core, incoming)) => (core, incoming),
         Err(error) => return give_up(&paths, error.rpc()),
     };
-    wait_until_settled(&core.plugins, &config).await;
-    tracing::info!("插件都稳定了，开始接收连接");
-
     // 宿主收到的插件通知由这个后台任务接走：Gone 记实例没了（名下的任务
-    // 转丢失）；Exited 只记日志——插件重启对账是后面任务的事；Register
-    // 也只记一笔，种类的事实来源是宿主手里的连接，不建第二份缓存。
+    // 转丢失）；Exited 按退避把插件重新拉起、握手登记之后再对一遍账；
+    // Register 记一笔，种类的事实来源是宿主手里的连接，不建第二份缓存。
+    // 它先于稳定等待跑起来：插件要在等待里完成重启，稳定才算数。
     let consumer = Arc::clone(&core);
     tokio::spawn(async move {
         while let Some(event) = incoming.recv().await {
@@ -96,7 +98,12 @@ async fn run(paths: Paths) -> io::Result<()> {
                     }
                 }
                 Incoming::Exited { plugin } => {
-                    tracing::warn!(plugin = %plugin, "插件进程退出了");
+                    let core = Arc::clone(&consumer);
+                    tokio::spawn(async move {
+                        if let Err(error) = core.on_exited(&plugin).await {
+                            tracing::warn!(plugin = %plugin, error = %error, "插件重启没走完");
+                        }
+                    });
                 }
                 Incoming::Register { plugin, kinds } => {
                     tracing::info!(plugin = %plugin, kinds = kinds.len(), "插件登记了种类表");
@@ -104,6 +111,12 @@ async fn run(paths: Paths) -> io::Result<()> {
             }
         }
     });
+    wait_until_settled(&core.plugins, &config).await;
+    tracing::info!("插件都稳定了，把账对回现实");
+    if let Err(error) = core.reconcile().await {
+        tracing::warn!(error = %error, "启动对账没有走完");
+    }
+    tracing::info!("开始接收连接");
 
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     loop {
@@ -135,20 +148,27 @@ fn give_up(paths: &Paths, err: RpcError) -> io::Result<()> {
     Err(io::Error::other(err.message))
 }
 
-/// 等每个插件走到稳定状态（ready/unavailable/down），最多 10 秒。
+/// 等每个插件走到稳定状态（ready/unavailable），最多 10 秒。
+/// `down` 不算稳定：它只是重启路上的过路状态，等下一次 ready。
 async fn wait_until_settled(host: &Host, config: &Config) {
     let deadline = tokio::time::Instant::now() + HOST_SETTLE_TIMEOUT;
-    while tokio::time::Instant::now() < deadline {
-        let settled = config.plugin.keys().all(|name| {
+    let settled = || {
+        config.plugin.keys().all(|name| {
             matches!(
                 host.state(name),
-                PluginState::Ready | PluginState::Unavailable | PluginState::Down
+                PluginState::Ready | PluginState::Unavailable
             )
-        });
-        if settled {
-            return;
+        })
+    };
+    while tokio::time::Instant::now() < deadline {
+        if settled() {
+            tokio::time::sleep(SETTLE_QUIET).await;
+            if settled() {
+                return;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

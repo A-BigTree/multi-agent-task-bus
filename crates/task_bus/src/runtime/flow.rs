@@ -255,8 +255,9 @@ pub fn report(
     Ok(changes)
 }
 
-/// 实例没了：把它名下标成 `gone`，持有的任务全部转 `lost`；
-/// 它创建的任务和 Agent 原样留着，不做级联（设计第 6 节）。
+/// 实例没了：把它名下标成 `gone`，它名下的进行中、阻塞和排队任务全部转
+/// `lost`——排队任务没人送也没人领了，标成丢失才好重派；它创建的任务和
+/// Agent 原样留着，不做级联（设计第 6 节）。
 pub fn instance_gone(s: &Snapshot, agent_id: Id, reason: &str, now: i64) -> Vec<Change> {
     let mut changes = Vec::new();
     if let Some(a) = s.agents.get(&agent_id) {
@@ -268,7 +269,10 @@ pub fn instance_gone(s: &Snapshot, agent_id: Id, reason: &str, now: i64) -> Vec<
     }
     for t in s.tasks.values().filter(|t| {
         t.assignee_id == Some(agent_id)
-            && matches!(t.state, TaskState::Running | TaskState::Blocked)
+            && matches!(
+                t.state,
+                TaskState::Running | TaskState::Blocked | TaskState::Queued
+            )
     }) {
         let mut nt = t.clone();
         nt.state = TaskState::Lost;

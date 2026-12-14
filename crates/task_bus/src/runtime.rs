@@ -18,7 +18,8 @@ use crate::notice;
 use crate::paths::Paths;
 use crate::plugin::{Host, Incoming, PluginState};
 use crate::plugin_proto::{
-    DeliverParams, IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams,
+    DeliverParams, IdentifyOk, IdentifyParams, ProbeItem, ProbeOk, ProbeParams, StartOk,
+    StartParams, StopParams,
 };
 use crate::runtime::rules::Target;
 use crate::store::{AgentDraft, Change, Snapshot, Store, TaskDraft};
@@ -83,10 +84,10 @@ impl Core {
 
     /// 认人（设计第 5.2 节）：看调用方环境里带着哪个插件声明的 ID 变量。
     ///
-    /// 带着而插件不 ready，报错不降级；「运行时、运行时里的 ID」对上账本
-    /// 就是它；对不上问插件，认领了就记一条 `joined`，报的 `runtime_id`
-    /// 和环境对不上算插件出错；两个插件都认领是 `ambiguous_runtime`；
-    /// 没人认领，调用方是操作者。
+    /// 「运行时、运行时里的 ID」对上账本就是它——账本认得出的不问插件，
+    /// 插件重启的空当也照认；对不上而插件不 ready，报错不降级；问插件，
+    /// 认领了就记一条 `joined`，报的 `runtime_id` 和环境对不上算插件出错；
+    /// 两个插件都认领是 `ambiguous_runtime`；没人认领，调用方是操作者。
     pub async fn identify(&self, caller_env: &BTreeMap<String, String>) -> Result<Caller, Error> {
         let s = self.store.snapshot().await?;
         let mut claims: Vec<Claim> = Vec::new();
@@ -94,14 +95,6 @@ impl Core {
             let Some(value) = caller_env.get(&detect.id_env) else {
                 continue;
             };
-            let state = self.plugins.state(&plugin);
-            if state != PluginState::Ready {
-                return Err(Error::Unavailable(format!(
-                    "调用方环境带着插件 {plugin} 声明的 {}，但它现在是 {}，认不了人",
-                    detect.id_env,
-                    state.label()
-                )));
-            }
             if let Some(a) = rules::live_agent_by_mapping(&s, &plugin, value) {
                 claims.push(Claim {
                     plugin,
@@ -109,6 +102,14 @@ impl Core {
                     ledger_id: Some(a.id),
                 });
                 continue;
+            }
+            let state = self.plugins.state(&plugin);
+            if state != PluginState::Ready {
+                return Err(Error::Unavailable(format!(
+                    "调用方环境带着插件 {plugin} 声明的 {}，但它现在是 {}，认不了人",
+                    detect.id_env,
+                    state.label()
+                )));
             }
             let mut env = BTreeMap::new();
             env.insert(detect.id_env.clone(), value.clone());
@@ -244,6 +245,12 @@ impl Core {
                 self.store.apply(&[Change::Agent(agent.clone())]).await?;
             }
             Err(error) => {
+                // 插件明确回绝的（起不来之类）：这条记录标 gone，错误原样回。
+                // 只是调用断了（超时、连接断、插件正重启）：账上停在拉起中，
+                // 等对账收拾（设计第 10.4 节）。
+                if matches!(error, Error::Unavailable(_)) {
+                    return Err(error);
+                }
                 agent.state = AgentState::Gone;
                 agent.gone_reason = Some(error.to_string());
                 agent.update_time = now_ms();
@@ -282,9 +289,9 @@ impl Core {
     }
 
     /// 停掉一个 Agent：先让插件停。实例从此没了，账照「实例没了」记
-    /// （[`flow::instance_gone`]）：它标成 `gone`，持有的进行中、阻塞任务
-    /// 全部转 `lost`，它创建的任务和 Agent 原样留着，不做级联（设计第 6 节）。
-    /// 插件那边的错误原样回，账不动。
+    /// （[`flow::instance_gone`]）：它标成 `gone`，它名下的进行中、阻塞和
+    /// 排队任务全部转 `lost`，它创建的任务和 Agent 原样留着，不做级联
+    /// （设计第 6 节）。插件那边的错误原样回，账不动。
     pub async fn agent_stop(&self, by: Caller, id: Id) -> Result<AgentView, Error> {
         let s = self.store.snapshot().await?;
         let agent = s
@@ -833,9 +840,9 @@ impl Core {
     }
 
     /// 插件报告一个实例没了（宿主的 [`Incoming::Gone`] 触发）：账上记成
-    /// gone，它持有的进行中、阻塞任务全部转 lost（[`flow::instance_gone`]），
+    /// gone，它名下的进行中、阻塞和排队任务全部转 lost（[`flow::instance_gone`]），
     /// 叫醒等待者。编号读不懂、账上没有这条映射、报信的插件对不上、
-    /// 或者本来就 gone，都只记一条日志不动账。
+    /// 或者本来就 gone，都记一条日志丢掉，不动账。
     pub async fn on_gone(&self, plugin: &str, instance: &str, reason: &str) -> Result<(), Error> {
         let Ok(id) = parse_agent_addr(instance) else {
             tracing::warn!(
@@ -861,6 +868,11 @@ impl Core {
                 return Ok(());
             }
             if agent.state == AgentState::Gone {
+                tracing::warn!(
+                    agent = %agent_addr(id),
+                    plugin = %plugin,
+                    "gone 的是已经不在的实例，丢掉"
+                );
                 return Ok(());
             }
             let changes = flow::instance_gone(&s, id, reason, now_ms());
@@ -874,6 +886,145 @@ impl Core {
             "实例没了，名下的任务转丢失"
         );
         self.wake.notify_waiters();
+        Ok(())
+    }
+
+    /// 插件进程退出了（宿主的 [`Incoming::Exited`] 触发）：按退避把它重新
+    /// 拉起——`BUS_RESTART_MS`（默认 1000）起步，每重启一次翻倍，最长 60 秒；
+    /// 重新握手、登记都回来了就对一遍账（[`Core::reconcile`]）。协议版本
+    /// 对不上而 `unavailable` 的不走这里（任务 7 的裁定：那不重启）。
+    pub async fn on_exited(&self, plugin: &str) -> Result<(), Error> {
+        let delay = self.plugins.restart_delay(plugin);
+        tracing::warn!(
+            plugin = %plugin,
+            delay = delay.as_millis() as u64,
+            "插件进程退出，稍后重启"
+        );
+        tokio::time::sleep(delay).await;
+        if !self.plugins.relaunch(plugin) {
+            return Ok(());
+        }
+        // 等它走到 ready：握手以 10 秒为限，比它多等一点。走不到就算了——
+        // 再退出的那一次会触发下一轮重启。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while self.plugins.state(plugin) == PluginState::Starting
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if self.plugins.state(plugin) == PluginState::Ready {
+            tracing::info!(plugin = %plugin, "插件重启完成，对一遍账");
+            self.reconcile().await?;
+        }
+        Ok(())
+    }
+
+    /// 对账（设计第 10.4 节「对外动作之前先记账」的逆操作——把账对回现实）。
+    /// 常驻进程启动时和每个插件重启之后调。
+    ///
+    /// 对每个就绪的插件，把它名下没标 gone 的实例（含没有运行时 ID 的
+    /// 拉起中）一次性交给 `probe`；回来说不在的走 [`flow::instance_gone`]
+    /// （原因「实例不在了」），还在而账上缺运行时 ID 的补上、停在拉起中的
+    /// 转空闲。配置里已经没有的插件，名下实例一律标 gone（原因「插件已
+    /// 移除」）。最后给每个活实例跑一遍 [`Core::pump`]，把没送到的话补上。
+    /// probe 只读不记账，回来统一在写锁里落账。
+    pub async fn reconcile(&self) -> Result<(), Error> {
+        let s = self.store.snapshot().await?;
+        let mut probed: Vec<(String, ProbeOk)> = Vec::new();
+        for name in self.config.plugin.keys() {
+            if self.plugins.state(name) != PluginState::Ready {
+                continue;
+            }
+            let instances: Vec<ProbeItem> = s
+                .agents
+                .values()
+                .filter(|a| a.state != AgentState::Gone && a.runtime == *name)
+                .map(|a| ProbeItem {
+                    instance: agent_addr(a.id),
+                    runtime_id: a.runtime_id.clone(),
+                })
+                .collect();
+            if instances.is_empty() {
+                continue;
+            }
+            let params = serde_json::to_value(ProbeParams { instances })
+                .map_err(|error| Error::Io(format!("probe 的参数编不出来：{error}")))?;
+            match self.plugins.call(name, "probe", params).await {
+                Ok(reply) => match serde_json::from_value::<ProbeOk>(reply) {
+                    Ok(ok) => probed.push((name.clone(), ok)),
+                    Err(error) => tracing::warn!(
+                        plugin = %name,
+                        error = %error,
+                        "probe 的回答形状不对，这个插件这轮不对账"
+                    ),
+                },
+                Err(error) => tracing::warn!(
+                    plugin = %name,
+                    error = %error,
+                    "probe 调不上，这个插件这轮不对账"
+                ),
+            }
+        }
+        {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            let now = now_ms();
+            let mut changes: Vec<Change> = Vec::new();
+            // 配置里已经没有的插件：名下活着的实例一律标 gone。
+            for a in s.agents.values().filter(|a| {
+                a.state != AgentState::Gone && !self.config.plugin.contains_key(&a.runtime)
+            }) {
+                changes.extend(flow::instance_gone(&s, a.id, "插件已移除", now));
+            }
+            for (plugin, ok) in &probed {
+                for instance in &ok.gone {
+                    let Ok(id) = parse_agent_addr(instance) else {
+                        continue;
+                    };
+                    let Some(a) = s.agents.get(&id) else {
+                        continue;
+                    };
+                    if a.state == AgentState::Gone || a.runtime != *plugin {
+                        continue;
+                    }
+                    changes.extend(flow::instance_gone(&s, id, "实例不在了", now));
+                }
+                for alive in &ok.alive {
+                    let Ok(id) = parse_agent_addr(&alive.instance) else {
+                        continue;
+                    };
+                    let Some(a) = s.agents.get(&id) else {
+                        continue;
+                    };
+                    if a.state == AgentState::Gone || a.runtime != *plugin {
+                        continue;
+                    }
+                    // 还在而账上缺运行时 ID 的补上；停在拉起中的转空闲。
+                    let missing_id = a.runtime_id.is_none() && !alive.runtime_id.is_empty();
+                    if missing_id || a.state == AgentState::Starting {
+                        let mut na = a.clone();
+                        if missing_id {
+                            na.runtime_id = Some(alive.runtime_id.clone());
+                        }
+                        na.state = AgentState::Idle;
+                        na.update_time = now;
+                        changes.push(Change::Agent(na));
+                    }
+                }
+            }
+            if !changes.is_empty() {
+                self.store.apply(&changes).await?;
+            }
+        }
+        // 对过账了，给每个活实例跑一遍 pump，把没送到的话补送出去。
+        let s = self.store.snapshot().await?;
+        for a in s.agents.values().filter(|a| {
+            a.state != AgentState::Gone
+                && self.config.plugin.contains_key(&a.runtime)
+                && self.plugins.state(&a.runtime) == PluginState::Ready
+        }) {
+            self.pump(a.id);
+        }
         Ok(())
     }
 

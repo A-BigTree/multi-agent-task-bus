@@ -9,12 +9,17 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::time::sleep;
 
 use crate::hc::{Feature, Hc};
 use crate::name;
-use crate::proto::{Failure, ID_ENV, IdentifyOk, IdentifyParams, StartOk, StartParams};
+use crate::proto::{
+    DeliverParams, Failure, ID_ENV, IdentifyOk, IdentifyParams, StartOk, StartParams, StopParams,
+};
+use crate::ready::{self, Decision};
 use crate::record;
 use crate::settings::Settings;
 
@@ -169,4 +174,138 @@ fn tool_of(program: Option<&String>) -> String {
         .and_then(|program| Path::new(program).file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| program.cloned().unwrap_or_default())
+}
+
+/// `rm` 撞上短暂 `live` 窗口（kill 发出了、状态还没落地）时的重试间隔
+/// 和次数上限。
+const RM_RETRY_MS: u64 = 50;
+const RM_RETRIES: u32 = 20;
+
+/// `deliver`：等终端就绪（闲着或没报状态）再把正文送进去。就绪判定一轮
+/// 轮来：间隔 [`ready::poll`]，上限 [`ready::timeout`]；`hc get` 查到
+/// `not_found` 是终端没了，按 `gone` 报；判定说停（`blocked`、已结束）
+/// 也立刻报。送达绝不带 `--force`——终端挡人（blocked）就该报错回去，
+/// 不能硬闯。`hc send` 成功但 `started == false` 说明正文塞进去了、
+/// Agent 却没动，按 `not_started` 报，提示去读终端。
+pub async fn deliver(state: &State, params: DeliverParams) -> Result<Value, Failure> {
+    let interval = ready::poll();
+    let limit = ready::timeout(state.settings.ready_timeout.saturating_mul(1000));
+    let deadline = Instant::now() + limit;
+    loop {
+        // 查一条终端记录，交给就绪判定。
+        let value = match state
+            .hc
+            .run_json(Some(Feature::Identify), &[params.runtime_id.as_str()])
+            .await
+        {
+            Ok(value) => value,
+            // 记录查不到：终端已经不在了。
+            Err(failure) if failure.kind == "not_found" => {
+                return Err(Failure::new(
+                    "gone",
+                    format!("{} 已经不在了", params.runtime_id),
+                    "",
+                ));
+            }
+            Err(failure) => return Err(failure),
+        };
+        match ready::decide(&record::parse_record(&value)?) {
+            Decision::Send => {
+                // 正文走 `--` 隔开，防它长得像开关。
+                let args = ["--", params.runtime_id.as_str(), params.text.as_str()];
+                match state.hc.run_json(Some(Feature::Deliver), &args).await {
+                    // Agent 没动：算没送过去。
+                    Ok(value) if value.get("started") == Some(&Value::Bool(false)) => {
+                        return Err(Failure::new(
+                            "not_started",
+                            format!("{} 未开始工作", params.runtime_id),
+                            format!("hc read {}", params.runtime_id),
+                        ));
+                    }
+                    // `started` 是 true 或没有（Agent 不上报状态）：送到。
+                    Ok(_) => return Ok(json!({})),
+                    // 它还在启动、画面没稳定：当这一轮等空，再试。
+                    Err(failure) if failure.kind == "unavailable" => {}
+                    Err(failure) => return Err(failure),
+                }
+            }
+            // 卡在要人处理的状态：别等了。
+            Decision::Stop(failure) => return Err(failure),
+            Decision::Wait => {}
+        }
+        // 这一轮没送出去：到点了报超时，不然睡一轮再查。
+        if Instant::now() >= deadline {
+            return Err(Failure::new(
+                "timeout",
+                format!(
+                    "等 {} 就绪超过了 {} 毫秒",
+                    params.runtime_id,
+                    limit.as_millis()
+                ),
+                format!("hc get {}", params.runtime_id),
+            ));
+        }
+        sleep(interval).await;
+    }
+}
+
+/// `stop`：停掉一个实例的终端并删记录。先把实例标进 [`State::abandoned`]，
+/// 这样并发跑着的 [`start`] 收尾时一定会看到标记、自己拆掉刚建出的终端
+/// 回 `gone`——`stop` 和 `start` 谁后到都能收拾干净。`runtime_id` 是空串
+/// （停「拉起中」）就按标签找我们的终端，找不到说明还没拉起什么，直接
+/// 回成功。kill 报 `not_found` 当已停，rm 报 `not_found` 当已删，其余
+/// 错误原样往上传。
+pub async fn stop(state: &State, params: StopParams) -> Result<Value, Failure> {
+    state
+        .abandoned
+        .lock()
+        .expect("abandoned 锁不上")
+        .insert(params.instance.clone());
+    // 停哪个终端：给了 runtime_id 就用它；空串按标签找。
+    let target = if params.runtime_id.is_empty() {
+        let label = record::label(&params.instance);
+        let value = state
+            .hc
+            .run_json(Some(Feature::Probe), &["--label", label.as_str()])
+            .await?;
+        let found = record::parse_list(&value)?
+            .into_iter()
+            .find(|record| record.live())
+            .map(|record| record.address);
+        match found {
+            Some(address) => address,
+            // 一条活着的都没有：没什么可停的。
+            None => return Ok(json!({})),
+        }
+    } else {
+        params.runtime_id
+    };
+    // kill：not_found 当已停。
+    match state
+        .hc
+        .run_json(Some(Feature::Stop), &[target.as_str()])
+        .await
+    {
+        Ok(_) => {}
+        Err(failure) if failure.kind == "not_found" => {}
+        Err(failure) => return Err(failure),
+    }
+    // rm：not_found 当已删；短暂的 live 窗口每 50ms 重试，重试用尽就把
+    // 最后一次的错误报出去。
+    let mut attempts = 0;
+    loop {
+        match state
+            .hc
+            .run_json(None, &["rm", "--json", target.as_str()])
+            .await
+        {
+            Ok(_) => return Ok(json!({})),
+            Err(failure) if failure.kind == "not_found" => return Ok(json!({})),
+            Err(failure) if failure.kind == "live" && attempts < RM_RETRIES => {
+                attempts += 1;
+                sleep(Duration::from_millis(RM_RETRY_MS)).await;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
 }

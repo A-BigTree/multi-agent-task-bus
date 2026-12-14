@@ -23,6 +23,9 @@ const POLL_ENV: &str = "BUS_HERDR_POLL_MS";
 /// 缺省的轮询间隔：250 毫秒。
 const DEFAULT_POLL_MS: u64 = 250;
 
+/// 就绪上限的环境变量。
+const TIMEOUT_ENV: &str = "BUS_HERDR_READY_TIMEOUT_MS";
+
 /// 判一条记录：不在了是 `Stop(gone)`；前台 `working` 是 `Wait`；
 /// `blocked` 是 `Stop(blocked)`；其余（闲着、没报状态）都是 `Send`。
 pub fn decide(record: &Record) -> Decision {
@@ -66,6 +69,19 @@ pub fn poll() -> Duration {
             .and_then(|text| text.parse::<u64>().ok())
             .filter(|ms| *ms >= 1)
             .unwrap_or(DEFAULT_POLL_MS),
+    )
+}
+
+/// 就绪上限：环境变量 `BUS_HERDR_READY_TIMEOUT_MS`（毫秒），解析失败或
+/// 者小于 1 都当 `default_ms`——调用方传设置里 `ready_timeout` 秒数换算
+/// 的毫秒数。
+pub fn timeout(default_ms: u64) -> Duration {
+    Duration::from_millis(
+        std::env::var(TIMEOUT_ENV)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .filter(|ms| *ms >= 1)
+            .unwrap_or(default_ms),
     )
 }
 

@@ -22,8 +22,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use proto::{
-    Detect, Failure, HelloOk, HelloParams, ID_ENV, IdentifyParams, Kind, Notification, PROTOCOL,
-    RUNTIME, RegisterParams, Reply, Request, StartParams,
+    DeliverParams, Detect, Failure, HelloOk, HelloParams, ID_ENV, IdentifyParams, Kind,
+    Notification, PROTOCOL, RUNTIME, RegisterParams, Reply, Request, StartParams, StopParams,
 };
 use settings::Settings;
 
@@ -102,11 +102,13 @@ async fn handle(
         "hello" => hello(request, tx, state).await,
         "identify" => handle_identify(request, tx, state).await,
         "start" => handle_start(request, tx, state).await,
+        "deliver" => handle_deliver(request, tx, state).await,
+        "stop" => handle_stop(request, tx, state).await,
         _ => {
             let failure = Failure::new(
                 "unknown_method",
                 format!("这个插件不认得方法 {}", request.method),
-                "这一版实现 hello、identify、start",
+                "这一版实现 hello、identify、start、deliver、stop",
             );
             send_reply(&tx, request.id, Err(failure));
         }
@@ -251,6 +253,63 @@ async fn handle_start(
         .await
         .map(|ok| serde_json::to_value(ok).expect("StartOk 总能变成 JSON"));
     send_reply(&tx, request.id, outcome);
+}
+
+/// `deliver`：同 `identify` 的路数，参数解好交给 [`ops::deliver`]——它
+/// 回的本来就是 JSON 值，原样交给写任务。
+async fn handle_deliver(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
+    let Some(state) = plugin_state(&state) else {
+        send_reply(&tx, request.id, Err(not_ready(&request.method)));
+        return;
+    };
+    let params: DeliverParams = match serde_json::from_value(request.params) {
+        Ok(params) => params,
+        Err(error) => {
+            send_reply(
+                &tx,
+                request.id,
+                Err(Failure::new(
+                    "invalid_params",
+                    format!("deliver 的参数不对：{error}"),
+                    "",
+                )),
+            );
+            return;
+        }
+    };
+    send_reply(&tx, request.id, ops::deliver(&state, params).await);
+}
+
+/// `stop`：同 `deliver` 的路数，参数解好交给 [`ops::stop`]。
+async fn handle_stop(
+    request: Request,
+    tx: mpsc::UnboundedSender<String>,
+    state: Arc<Mutex<Option<Arc<ops::State>>>>,
+) {
+    let Some(state) = plugin_state(&state) else {
+        send_reply(&tx, request.id, Err(not_ready(&request.method)));
+        return;
+    };
+    let params: StopParams = match serde_json::from_value(request.params) {
+        Ok(params) => params,
+        Err(error) => {
+            send_reply(
+                &tx,
+                request.id,
+                Err(Failure::new(
+                    "invalid_params",
+                    format!("stop 的参数不对：{error}"),
+                    "",
+                )),
+            );
+            return;
+        }
+    };
+    send_reply(&tx, request.id, ops::stop(&state, params).await);
 }
 
 /// 把一条回复交给写任务。

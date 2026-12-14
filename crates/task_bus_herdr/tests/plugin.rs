@@ -230,6 +230,127 @@ fn start_passes_label_cwd_native_params_and_survives_name_collisions_and_cjk_nam
 }
 
 #[test]
+fn deliver_waits_for_working_sends_to_silent_and_refuses_blocked_and_not_started() {
+    let f = Fixture::new();
+    let mut p = f.plugin_with_env(&[
+        ("BUS_HERDR_POLL_MS", "50"),
+        ("FAKE_AGENT_BUSY_MS", "400"),
+        ("FAKE_HC_STARTED_MS", "400"),
+    ]);
+    p.hello(&f.herdr_config_all_modes()).unwrap();
+    // 1. 先 working 后 idle：等到 idle 才送
+    let t_busy = p
+        .call(
+            "start",
+            json!({"instance": "r2", "kind": "busy", "name": "b", "cwd": f.root_str(), "env": {}}),
+        )
+        .unwrap()["runtime_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        p.call(
+            "deliver",
+            json!({"instance": "r2", "runtime_id": t_busy, "text": "hello"})
+        )
+        .is_ok()
+    );
+    // 2. 不上报状态的 silent（Review Focus #2）：立刻送，started: null 算送到
+    let t_silent = p.call("start", json!({"instance": "r3", "kind": "silent", "name": "s", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned();
+    assert!(
+        p.call(
+            "deliver",
+            json!({"instance": "r3", "runtime_id": t_silent, "text": "带\"引号\n和🚀"})
+        )
+        .is_ok()
+    );
+    assert_eq!(f.sent().last().unwrap()["text"], "带\"引号\n和🚀");
+    // 3. blocked：不带 --force，直接报 blocked
+    let t_blk = p.call("start", json!({"instance": "r4", "kind": "blocked", "name": "k", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned();
+    wait_until("报出 blocked", || {
+        f.hc_json(&["get", "--json", &t_blk])["status"]["state"] == "blocked"
+    });
+    assert_eq!(
+        p.call(
+            "deliver",
+            json!({"instance": "r4", "runtime_id": t_blk, "text": "hi"})
+        )
+        .unwrap_err()["kind"],
+        "blocked"
+    );
+    assert!(
+        !f.invocations().iter().any(|i| i["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--force"))
+    );
+    // 4. deaf（started: false）：算送不过去
+    let t_deaf = p
+        .call(
+            "start",
+            json!({"instance": "r5", "kind": "deaf", "name": "d", "cwd": f.root_str(), "env": {}}),
+        )
+        .unwrap()["runtime_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_until("报出 idle", || {
+        f.hc_json(&["get", "--json", &t_deaf])["status"]["state"] == "idle"
+    });
+    assert_eq!(
+        p.call(
+            "deliver",
+            json!({"instance": "r5", "runtime_id": t_deaf, "text": "hi"})
+        )
+        .unwrap_err()["kind"],
+        "not_started"
+    );
+}
+
+#[test]
+fn stop_kills_and_removes_and_cleans_up_an_abandoned_start() {
+    let f = Fixture::new();
+    let mut p = f.plugin();
+    p.hello(&f.herdr_config_worker()).unwrap();
+    let t2 = p.call("start", json!({"instance": "r2", "kind": "worker", "name": "w", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned();
+    assert!(
+        p.call("stop", json!({"instance": "r2", "runtime_id": t2}))
+            .is_ok()
+    );
+    assert_eq!(f.hc_err(&["get", "--json", &t2])["kind"], "not_found");
+    // 停拉起中，且没拉起过：空 runtime_id 找不到也回 ok
+    assert!(
+        p.call("stop", json!({"instance": "r9", "runtime_id": ""}))
+            .is_ok()
+    );
+    // 拉起进行到一半被停（Review Focus #5）：之后冒出来的终端要被收拾掉
+    std::fs::write(f.hc_dir().join("delay-run-ms"), "500").unwrap();
+    let start_id = p.request(
+        "start",
+        json!({"instance": "r3", "kind": "worker", "name": "w3", "cwd": f.root_str(), "env": {}}),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        p.call("stop", json!({"instance": "r3", "runtime_id": ""}))
+            .is_ok()
+    );
+    assert_eq!(
+        p.reply(start_id, Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err()["kind"],
+        "gone"
+    );
+    assert!(
+        f.hc_json(&["ls", "--all", "--json", "--label", "task-bus=r3"])["terminals"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "不能留孤儿终端"
+    );
+}
+
+#[test]
 fn fake_agent_silent_mode_never_emits_status() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fake_agent"))

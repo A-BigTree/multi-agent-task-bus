@@ -281,15 +281,22 @@ impl Bus {
     }
 
     /// 跑一条 `bus` 子命令，回它的 stdout；身份变量（`HC_TERMINAL_ID`）
-    /// 随父环境原样继承过去。
+    /// 随父环境原样继承过去。`bus` 拉不起来（`BUS_BIN` 指错、真 `hc` 终端
+    /// 的登录环境 PATH 里没有）是预期内的环境状况：记一行日志回空串，
+    /// 调用方落进「没领到」的 Null 分支，替身继续活着，不 panic。
     fn run(&self, args: &[&str]) -> String {
         let mut command = Command::new(&self.bin);
         command.args(args);
         if let Some(home) = &self.home {
             command.env("TASK_BUS_HOME", home);
         }
-        let output = command.output().expect("跑不起来 bus 命令");
-        String::from_utf8_lossy(&output.stdout).to_string()
+        match command.output() {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
+            Err(error) => {
+                eprintln!("fake_agent：跑不起来 bus（{}）：{error}", self.bin);
+                String::new()
+            }
+        }
     }
 }
 
@@ -368,4 +375,22 @@ fn append_line(path: &Path, line: &str) {
         .open(path)
         .expect("状态文件打不开");
     writeln!(file, "{line}").expect("状态文件写不进");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `BUS_BIN` 指到不存在的路径时不 panic：回空串（调用方落进「没领到」
+    /// 的 Null 分支，记一条后回 idle），替身继续活着。
+    #[test]
+    fn a_missing_bus_binary_returns_empty_output_instead_of_panicking() {
+        let bus = Bus {
+            bin: "/nonexistent/fake-agent-missing-bus".to_owned(),
+            home: None,
+        };
+        assert_eq!(bus.run(&["task", "next", "--json"]), "");
+        // 连跑几次也一样，不会在第一条命令上炸掉读循环。
+        assert_eq!(bus.run(&["task", "report", "j1", "done", "--json"]), "");
+    }
 }

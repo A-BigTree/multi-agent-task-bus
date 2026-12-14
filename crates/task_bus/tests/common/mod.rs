@@ -131,7 +131,7 @@ impl Session {
         );
         (
             output.status.code().unwrap_or(-1),
-            parse_error(args, &output.stderr),
+            parse_error(&output.stderr),
         )
     }
 
@@ -146,7 +146,7 @@ impl Session {
         );
         (
             output.status.code().unwrap_or(-1),
-            parse_error(args, &output.stderr),
+            parse_error(&output.stderr),
         )
     }
 
@@ -223,15 +223,10 @@ fn parse_json(args: &[&str], stdout: &str) -> Value {
     })
 }
 
-/// 断言失败之后的 stderr 解出 `error` 对象。
-fn parse_error(args: &[&str], stderr: &str) -> Value {
-    let value: Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|error| {
-        panic!(
-            "`bus {}` 的 stderr 不是 JSON（{error}）：{:?}",
-            args.join(" "),
-            stderr
-        )
-    });
+/// 失败输出的 stderr 解出 `error` 对象。
+pub fn parse_error(stderr: &str) -> Value {
+    let value: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("`bus` 的 stderr 不是 JSON（{error}）：{stderr:?}"));
     value["error"].clone()
 }
 

@@ -307,7 +307,7 @@ methods! { &Call<'_>;
     "server.status" => status, StatusParams => StatusResult, "看常驻进程和各插件的状态。", errors [];
     "server.stop" => stop, StopParams => Value, "让常驻进程回完这条就退出。", errors [];
     "rpc.discover" => document, DiscoverParams => Value, "整份 OpenRPC 文档。", errors [];
-    "agent.create" => agent_create, AgentCreateParams => AgentView, "建一个 Agent：插件拉起实例，账本记下映射。", errors ["invalid_params", "not_found", "unavailable"];
+    "agent.create" => agent_create, AgentCreateParams => AgentView, "建一个 Agent：插件拉起实例，账本记下映射。", errors ["invalid_params", "not_found", "unavailable", "gone"];
     "agent.list" => agent_list, AgentListParams => Vec<AgentView>, "自己范围里的 Agent；操作者看整本账。", errors ["invalid_params", "unavailable"];
     "agent.kinds" => agent_kinds, AgentKindsParams => Vec<KindView>, "现在能建的种类。", errors ["invalid_params", "unavailable"];
     "agent.stop" => agent_stop, AgentStopParams => AgentView, "让插件停掉一个实例，账本记成 gone。", errors ["invalid_params", "not_found", "unavailable", "gone"];

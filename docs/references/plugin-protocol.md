@@ -68,7 +68,9 @@
 
 ## `stop`
 
-总线让实例停下。停不掉回 `error`。
+总线让实例停下。停不掉回 `error`。`runtime_id` 可以是空串，表示总线
+只有实例编号（实例停在拉起中）；插件凭实例编号尽力找回并停掉，找不到
+就回 `ok`。
 
 ```json
 {"id":4,"method":"stop","params":{"instance":"r2","runtime_id":"t8q"}}

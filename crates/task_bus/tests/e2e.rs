@@ -89,7 +89,7 @@ fn a_terminal_the_plugin_claims_is_recorded_once_as_a_joined_agent() {
     assert_eq!(
         s.json(&["agent", "ls", "--json"]),
         json!([{"id":"r1","name":"","runtime":"fake","runtime_id":"t1",
-        "state":"idle","origin":"joined","owner":null,"under_task":null,"cwd":"/repo","extra":{},"busy":false}])
+        "state":"idle","gone_reason":null,"origin":"joined","owner":null,"under_task":null,"cwd":"/repo","extra":{},"busy":false}])
     );
     std::fs::write(s.fake_dir().join("agents"), "t1\nt9\n").unwrap();
     s.as_terminal(Some("t9"));
@@ -209,6 +209,46 @@ fn stopping_an_agent_tells_the_plugin() {
         "gone",
         "不在的不能再停"
     );
+}
+
+#[test]
+fn a_launch_in_progress_can_be_abandoned_by_stopping() {
+    let mut s = Session::new();
+    s.set_env("FAKE_PLUGIN_SLOW_MS", "800");
+    let (_r2, _) = master_and_worker(&mut s, "slow-start");
+    let (created, stopped) = std::thread::scope(|scope| {
+        let creating =
+            scope.spawn(|| s.bus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
+        wait_until("r3 拉起中", || {
+            s.json(&["agent", "ls", "--json"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "r3" && a["state"] == "starting")
+        });
+        let stopped = s.json(&["agent", "stop", "r3"]);
+        (creating.join().unwrap(), stopped)
+    });
+    assert_eq!(
+        (
+            stopped["state"].as_str().unwrap(),
+            stopped["gone_reason"].as_str().unwrap()
+        ),
+        ("gone", "拉起中断，手动停止")
+    );
+    // 两种次序都对：拉起先回来，create 成功；停先落地，create 报 gone。
+    if !created.status.success() {
+        assert_eq!(parse_error(&created.stderr)["kind"], "gone");
+    }
+    let r3 = &s.json(&["agent", "ls", "--json"])[2];
+    assert_eq!(
+        (
+            r3["state"].as_str().unwrap(),
+            r3["gone_reason"].as_str().unwrap()
+        ),
+        ("gone", "拉起中断，手动停止")
+    );
+    assert!(s.read("stopped").contains("r3"));
 }
 
 #[test]

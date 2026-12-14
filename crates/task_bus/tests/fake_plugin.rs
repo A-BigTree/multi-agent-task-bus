@@ -18,6 +18,8 @@
 //! - `crash-after-start`：第一次收到 `start` 时先把实例记进 `started`，
 //!   然后不回话直接退出；被重新拉起后和 `ok` 一样。
 //! - `hang-start`、`hang-deliver`：对应的请求永远不回。
+//! - `slow-start`：和 `ok` 一样，另外 `start` 先睡 `FAKE_PLUGIN_SLOW_MS`
+//!   毫秒（缺省 600）再照常回答，好让总线在拉起回来之前把记录停掉。
 //! - `noisy`：和 `ok` 一样，另外 `start` 回两次、再报一条实例编号 `r999`
 //!   的 `gone`；收到 `deliver` 时对真正的实例发两条一样的 `gone`。
 
@@ -38,7 +40,7 @@ fn main() {
     match mode.as_str() {
         "ok" | "bad-version" | "bad-version-exit" | "fail-start" | "blocked" | "swallow"
         | "gone-on-file" | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver"
-        | "noisy" => {
+        | "noisy" | "slow-start" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
             }
@@ -49,7 +51,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy、slow-start"
             );
             std::process::exit(2);
         }
@@ -179,6 +181,15 @@ fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
             if mode == "fail-start" {
                 Err(json!({"kind": "spawn_failed", "message": "起不来", "hint": ""}))
             } else {
+                // slow-start：先把拉起拖住再回话（FAKE_PLUGIN_SLOW_MS 毫秒，
+                // 缺省 600），总线就有机会在拉起回来之前把这条记录停掉。
+                if mode == "slow-start" {
+                    let ms = std::env::var("FAKE_PLUGIN_SLOW_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(600);
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 let ok = start(params);
                 // crash-after-start：实例记下了，回话不发了，进程直接退；
                 // 再被拉起就和 ok 一样。

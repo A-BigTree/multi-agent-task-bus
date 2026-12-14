@@ -24,6 +24,8 @@ pub struct AgentView {
     pub runtime_id: Option<String>,
     /// `starting`、`idle`、`gone`。
     pub state: String,
+    /// 不在了的原因，活着的时候是没有的。
+    pub gone_reason: Option<String>,
     /// `joined`（自己加进来的）或 `created`（总线拉起的）。
     pub origin: String,
     /// 创建者的地址，操作者建的就是没有。
@@ -56,6 +58,7 @@ pub fn agent(a: &Agent, s: &Snapshot) -> AgentView {
         runtime: a.runtime.clone(),
         runtime_id: a.runtime_id.clone(),
         state: state_word(a.state),
+        gone_reason: a.gone_reason.clone(),
         origin: origin_word(a.origin),
         owner: a.owner_id.map(agent_addr),
         under_task: a.under_task_id.map(task_addr),

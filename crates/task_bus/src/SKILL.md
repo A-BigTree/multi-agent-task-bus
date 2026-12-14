@@ -21,8 +21,9 @@
 什么时候用：手头的活要分给下级去做。
 
 `--json` 后的字段：`id`（`r2` 这样的编号）、`name`、`runtime`（插件名）、
-`runtime_id`（运行时那边的标识）、`state`、`origin`（`created`）、
-`owner`（创建者的编号）、`under_task`、`cwd`、`extra`、`busy`。
+`runtime_id`（运行时那边的标识）、`state`、`gone_reason`（不在的原因，
+活着就是没有）、`origin`（`created`）、`owner`（创建者的编号）、
+`under_task`、`cwd`、`extra`、`busy`。
 
 ## bus agent ls
 
@@ -33,7 +34,7 @@
 
 `--json` 后的字段：数组，每项同 `bus agent create` 的返回；`origin` 是
 `joined`（自己加进来的）或 `created`（总线拉起的），`busy` 表示手上
-有没有正在干的活。
+有没有正在干的活，`gone_reason` 是不在的原因。
 
 ## bus agent kinds
 
@@ -48,12 +49,14 @@
 ## bus agent stop <r>
 
 让插件停掉这个实例，账本记成 `gone`。谁能停：创建它的人、它自己、
-操作者，以及它所在任务子树的经手人。不在的不能再停（`gone`，退出
-码 9）。名下的任务不会跟着消失，要继续就得重派。
+操作者，以及它所在任务子树的经手人。拉起中的也能停，记的原因是
+「拉起中断，手动停止」。不在的不能再停（`gone`，退出码 9）。名下的
+任务不会跟着消失，要继续就得重派。
 
 什么时候用：下级卡死了，或者活干完收摊。
 
-`--json` 后的字段：同 `bus agent create`，`state` 是 `gone`。
+`--json` 后的字段：同 `bus agent create`，`state` 是 `gone`，
+`gone_reason` 是停掉的原因。
 
 ## bus agent claim <r>
 

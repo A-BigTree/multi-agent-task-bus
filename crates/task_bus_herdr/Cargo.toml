@@ -1,0 +1,32 @@
+[package]
+name = "task_bus_herdr"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT"
+publish = false
+autotests = false
+
+[lib]
+name = "task_bus_herdr"
+path = "src/lib.rs"
+
+# 插件本体：`bus` 按配置里的 command 拉起这个常驻进程，靠协议说话。
+[[bin]]
+name = "bus-plugin-herdr"
+path = "src/main.rs"
+
+# 每个测试文件注册一个目标：夹具里用 `CARGO_BIN_EXE_bus-plugin-herdr`
+# 才能拿到编译期的插件绝对路径（CI 上测试二进制会被挪走，按目录找不成立）。
+[[test]]
+name = "plugin"
+path = "tests/plugin.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# io-std 是 workspace features 之外补的：tokio::io::stdin/stdout（主循环的
+# 两根管道）靠它，其余都跟 workspace 走。
+tokio = { workspace = true, features = ["io-std"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

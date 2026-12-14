@@ -252,6 +252,42 @@ fn a_launch_in_progress_can_be_abandoned_by_stopping() {
 }
 
 #[test]
+fn a_launch_abandoned_before_its_start_replies_reports_gone() {
+    let mut s = Session::new();
+    s.set_env("FAKE_PLUGIN_LATE_START", "1");
+    s.set_env("FAKE_PLUGIN_SLOW_MS", "800");
+    let (_r2, _) = master_and_worker(&mut s, "slow-start-late");
+    let created = std::thread::scope(|scope| {
+        let creating =
+            scope.spawn(|| s.bus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
+        wait_until("r3 拉起中", || {
+            s.json(&["agent", "ls", "--json"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "r3" && a["state"] == "starting")
+        });
+        let stopped = s.json(&["agent", "stop", "r3"]);
+        let created = creating.join().unwrap();
+        (created, stopped)
+    });
+    let (created, stopped) = created;
+    // 停先落地：这一次 create 是确定性地报 gone——「拉起回来不再复活」的核心分支被真实执行。
+    assert_eq!(created.status.code(), Some(9));
+    assert_eq!(parse_error(&created.stderr)["kind"], "gone");
+    assert_eq!(
+        (
+            stopped["state"].as_str().unwrap(),
+            stopped["gone_reason"].as_str().unwrap()
+        ),
+        ("gone", "拉起中断，手动停止")
+    );
+    let r3 = &s.json(&["agent", "ls", "--json"])[2];
+    assert_eq!(r3["state"], "gone");
+    assert!(s.read("stopped").contains("r3"));
+}
+
+#[test]
 fn claiming_repoints_an_agent_to_the_calling_terminal() {
     let mut s = Session::new();
     s.config("ok");

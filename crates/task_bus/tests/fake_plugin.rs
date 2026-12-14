@@ -20,6 +20,9 @@
 //! - `hang-start`、`hang-deliver`：对应的请求永远不回。
 //! - `slow-start`：和 `ok` 一样，另外 `start` 先睡 `FAKE_PLUGIN_SLOW_MS`
 //!   毫秒（缺省 600）再照常回答，好让总线在拉起回来之前把记录停掉。
+//! - `slow-start-late`：和 `ok` 一样，另外 `start` 的应答由后台线程睡
+//!   `FAKE_PLUGIN_SLOW_MS` 毫秒（缺省 600）之后再写——主循环不等它，
+//!   排队的 `stop` 会先被处理并应答，`start` 的应答晚到（停先落地的次序）。
 //! - `noisy`：和 `ok` 一样，另外 `start` 回两次、再报一条实例编号 `r999`
 //!   的 `gone`；收到 `deliver` 时对真正的实例发两条一样的 `gone`。
 
@@ -40,7 +43,7 @@ fn main() {
     match mode.as_str() {
         "ok" | "bad-version" | "bad-version-exit" | "fail-start" | "blocked" | "swallow"
         | "gone-on-file" | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver"
-        | "noisy" | "slow-start" => {
+        | "noisy" | "slow-start" | "slow-start-late" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
             }
@@ -51,7 +54,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy、slow-start"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy、slow-start、slow-start-late"
             );
             std::process::exit(2);
         }
@@ -79,6 +82,23 @@ fn serve(mode: &str) {
         if (mode == "hang-start" && method == "start")
             || (mode == "hang-deliver" && method == "deliver")
         {
+            continue;
+        }
+        // slow-start-late：start 照 ok 一样记账，应答交给后台线程睡够
+        // FAKE_PLUGIN_SLOW_MS 毫秒（缺省 600）再写（write_line 每次上锁，
+        // 和主循环错开写）；主循环对这条请求不再应答，排队的 stop 会先
+        // 被处理并应答，start 的应答晚到——停先落地的次序。
+        if mode == "slow-start-late" && method == "start" {
+            let ok = start(&request["params"]);
+            let reply = json!({"id": id, "ok": ok, "error": null});
+            std::thread::spawn(move || {
+                let ms = std::env::var("FAKE_PLUGIN_SLOW_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(600);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let _ = write_line(&reply);
+            });
             continue;
         }
         let reply = match handle(mode, &method, &request["params"]) {

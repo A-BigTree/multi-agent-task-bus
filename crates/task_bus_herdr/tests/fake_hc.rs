@@ -118,10 +118,15 @@ fn with_state<T>(dir: &Path, change: impl FnOnce(&mut State) -> T) -> T {
 }
 
 /// 往一个 jsonl 文件追加一行；写不进去只当这条日志丢了（替身不该因为
-/// 日志炸掉）。
+/// 日志炸掉）。整行连同换行拼进一个缓冲、一次 `write_all` 出去：插件
+/// 盯梢之后 `events` 进程会和前台命令并发追加同一份流水，分片的写会
+/// 撕行，读流水的一方就得碰运气。
 fn append_jsonl(path: &Path, line: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
+        let mut row = String::with_capacity(line.len() + 1);
+        row.push_str(line);
+        row.push('\n');
+        let _ = file.write_all(row.as_bytes());
     }
 }
 

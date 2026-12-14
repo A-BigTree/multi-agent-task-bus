@@ -408,3 +408,51 @@ fn fake_agent_silent_mode_never_emits_status() {
     assert!(out.status.success());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("7501"));
 }
+
+#[test]
+fn a_dying_terminal_emits_gone_and_a_dropped_events_stream_recovers() {
+    let f = Fixture::new();
+    let mut p = f.plugin_with_env(&[("BUS_HERDR_EVENTS_RETRY_MS", "100")]);
+    p.hello(&f.herdr_config_all_modes()).unwrap();
+    // 1. 终端自己退出 → 发 gone
+    let t2 = p.call("start", json!({"instance": "r2", "kind": "exit_soon", "name": "e", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned();
+    std::fs::write(f.agent_dir().join(format!("exit-{t2}")), "").unwrap();
+    let n = p
+        .notification(Duration::from_secs(5))
+        .expect("应该收到 gone");
+    assert_eq!(
+        (
+            n["method"].as_str().unwrap(),
+            n["params"]["instance"].as_str().unwrap(),
+            n["params"]["reason"].as_str().unwrap()
+        ),
+        ("gone", "r2", "exited")
+    );
+    // 2. hc events 进程断联，期间终端也死了（Review Focus #3）→ 恢复重连后从快照认出来报 gone
+    let t3 = p.call("start", json!({"instance": "r3", "kind": "master", "name": "m", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned();
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::write(f.hc_dir().join("drop-events"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    f.hc_json(&["kill", "--json", &t3]);
+    std::fs::remove_file(f.hc_dir().join("drop-events")).unwrap();
+    let n = p
+        .notification(Duration::from_secs(5))
+        .expect("重连后快照应补发 gone");
+    assert_eq!(
+        (
+            n["method"].as_str().unwrap(),
+            n["params"]["instance"].as_str().unwrap()
+        ),
+        ("gone", "r3")
+    );
+    // 3. 主动 stop 的终端不重复发 gone
+    let t4 = p.call("start", json!({"instance": "r4", "kind": "master", "name": "m4", "cwd": f.root_str(), "env": {}})).unwrap()["runtime_id"].as_str().unwrap().to_owned();
+    assert!(
+        p.call("stop", json!({"instance": "r4", "runtime_id": t4}))
+            .is_ok()
+    );
+    assert!(
+        p.notification(Duration::from_millis(400)).is_none(),
+        "主动停的不该再发 gone"
+    );
+}

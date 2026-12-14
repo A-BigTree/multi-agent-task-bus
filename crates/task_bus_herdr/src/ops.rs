@@ -4,7 +4,8 @@
 //! 享）：设置、跑 `hc` 的入口，外加「拉起中途被喊停」的实例集合——`stop`
 //! （任务 10）往里标，[`start`] 收尾时查。每个处理函数吃 `&State` 和解好
 //! 的参数，回 JSON 或 [`Failure`]，不碰通道：回复由 lib.rs 的主循环统一
-//! 交给写任务。
+//! 交给写任务。唯一的例外是盯梢器的 `gone` 通知——[`State`] 里的
+//! [`Watcher`] 拿着写通道的发送端，终端没了直接把通知交给写任务。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -12,6 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 use crate::hc::{Feature, Hc};
@@ -22,6 +24,7 @@ use crate::proto::{
 use crate::ready::{self, Decision};
 use crate::record;
 use crate::settings::Settings;
+use crate::watch::Watcher;
 
 /// 插件的状态：握手成功后建一次，后面的每个请求都拿到它。
 pub struct State {
@@ -32,12 +35,15 @@ pub struct State {
     /// 拉起中途被喊停的实例集合：`stop` 在拉起进行中往里标，[`start`]
     /// 收尾时看到就拆掉刚建出的终端、回 `gone`。
     pub abandoned: Mutex<BTreeSet<String>>,
-    // 盯梢器（我们拉起的每个终端跟一个 `hc events`）：任务 12 挂上来。
+    /// 盯梢器：我们拉起的每个终端跟一个 `hc events`，终端没了由它报
+    /// `gone`（任务 12）。
+    pub watcher: Watcher,
 }
 
 impl State {
-    /// 从设置建插件状态：`hc` 的入口直接取设置里的程序和参数表。
-    pub fn new(settings: Settings) -> State {
+    /// 从设置建插件状态：`hc` 的入口直接取设置里的程序和参数表；
+    /// `notify` 是写通道的发送端，盯梢器的 `gone` 通知从这里上桌。
+    pub fn new(settings: Settings, notify: mpsc::UnboundedSender<String>) -> State {
         let hc = Hc {
             program: settings.hc.clone(),
             params: settings.params.clone(),
@@ -46,6 +52,7 @@ impl State {
             settings,
             hc,
             abandoned: Mutex::new(BTreeSet::new()),
+            watcher: Watcher::new(notify),
         }
     }
 }
@@ -133,6 +140,11 @@ pub async fn start(state: &State, params: StartParams) -> Result<StartOk, Failur
         return Err(Failure::new("gone", "拉起中途被停掉了", ""));
     }
     let record = record::parse_record(&value)?;
+    // 拉起成功：挂上盯梢。往后终端退出、被杀、被删，都由盯梢器报
+    // `gone`；认领（identify）来的终端不盯——控制方已定的裁定。
+    state
+        .watcher
+        .watch(state.hc.clone(), params.instance, address);
     Ok(StartOk {
         runtime_id: record.address,
         extra: json!({
@@ -256,6 +268,9 @@ pub async fn deliver(state: &State, params: DeliverParams) -> Result<Value, Fail
 /// 回成功。kill 报 `not_found` 当已停，rm 报 `not_found` 当已删，其余
 /// 错误原样往上传。
 pub async fn stop(state: &State, params: StopParams) -> Result<Value, Failure> {
+    // 主动停：第一件事先摘盯梢——任务 abort 掉、表里除名，之后 kill
+    // 和 rm 造成的死亡就没人报 `gone` 了（主动停的不重复报）。
+    state.watcher.unwatch(&params.instance);
     state
         .abandoned
         .lock()

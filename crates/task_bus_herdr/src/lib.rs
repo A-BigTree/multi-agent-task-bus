@@ -5,7 +5,8 @@
 //! （写完就冲）。读不懂的行记一条日志跳过；输入结束（EOF）就退出。
 //! 协议类型在 [`proto`]，设置解析在 [`settings`]；跑 `hc` 的那一层在
 //! [`hc`]，终端记录的解析在 [`record`]，名字消毒在 [`name`]，就绪判定
-//! 在 [`ready`]，插件状态和各请求的活儿在 [`ops`]。
+//! 在 [`ready`]，插件状态和各请求的活儿在 [`ops`]，盯梢实例生死的在
+//! [`watch`]。
 
 pub mod hc;
 pub mod name;
@@ -14,6 +15,7 @@ pub mod proto;
 pub mod ready;
 pub mod record;
 pub mod settings;
+pub mod watch;
 
 use std::sync::{Arc, Mutex};
 
@@ -73,6 +75,10 @@ async fn event_loop() -> i32 {
             }
         }
     }
+    // 收摊：先放掉插件状态——盯梢器随 [`watch::Watcher`] 的 drop abort
+    // 全部盯梢任务、`hc events` 子进程一起被收掉，不再有发送端从后台
+    // 冒出来；然后撤掉主发送端，写任务把积压冲完就退。
+    state.lock().expect("插件状态锁不上").take();
     drop(tx); // 发送端都没了，写任务把积压冲完就退
     let _ = writer.await;
     0
@@ -168,7 +174,8 @@ async fn hello(
             env: Vec::new(),
         },
     };
-    // 把插件状态存起来：设置加上按设置拼的 `hc` 入口。
+    // 把插件状态存起来：设置加上按设置拼的 `hc` 入口；盯梢器拿着写
+    // 通道发送端的克隆，`gone` 通知和回复走同一根管。
     // register 的种类来自设置里的 agent 表，name/summary/command 原样报上去。
     let kinds = settings
         .agent
@@ -179,7 +186,7 @@ async fn hello(
             command: kind.command.clone(),
         })
         .collect();
-    *state.lock().expect("插件状态锁不上") = Some(Arc::new(ops::State::new(settings)));
+    *state.lock().expect("插件状态锁不上") = Some(Arc::new(ops::State::new(settings, tx.clone())));
     send_reply(
         &tx,
         request.id,

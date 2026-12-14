@@ -108,7 +108,8 @@ impl Plugin {
     }
 
     /// 等指定 id 的回答，最多 `timeout`；等的过程中收到的别的回答存进
-    /// `pending`、收到的通知存进 `notifications`，都不是这条的菜。
+    /// `pending`、收到的通知存进 `notifications`（握手的 register 横幅
+    /// 除外，直接丢），都不是这条的菜。
     pub fn reply(&mut self, id: u64, timeout: Duration) -> Option<Result<Value, Value>> {
         // 先查存货：等通知时收下的回答可能正好是这条。
         if let Some(index) = self
@@ -124,7 +125,15 @@ impl Plugin {
                 .messages
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(value) if value.get("method").is_some() => self.notifications.push(value),
+                Ok(value) if value.get("method").is_some() => {
+                    // register 是握手的横幅：插件回完 hello 紧跟一条。等回答
+                    // 的路上撞见就丢掉不囤——想看它的测试（握手那条）在
+                    // hello 之后立刻等通知，拿得到；囤进存货反而会顶在后面
+                    // 真正要等的 gone 前面，把等通知的测试全带歪。
+                    if value["method"] != "register" {
+                        self.notifications.push(value);
+                    }
+                }
                 Ok(value) => {
                     if value.get("id").and_then(Value::as_u64) == Some(id) {
                         return Some(Self::to_result(value));

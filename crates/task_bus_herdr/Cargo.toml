@@ -41,6 +41,13 @@ path = "tests/plugin.rs"
 name = "e2e"
 path = "tests/e2e.rs"
 
+# 用真实 `hc` 的测试：只读探活发现本机当前会话的 core 在跑才跑（CI 没装
+# `hc`，自动跳过）。不走 `Fixture`（它软链了假 hc）：守卫自己搭环境、自建
+# 带 `task-bus=` label 的隔离主控终端，收摊只清理自己登记的地址。
+[[test]]
+name = "real_hc"
+path = "tests/real_hc.rs"
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

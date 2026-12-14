@@ -218,6 +218,9 @@ impl Drop for Plugin {
 }
 
 /// 最多等 10 秒，条件一直不成立就带上 `what` 失败。
+// real_hc 目标带了自己的 20 秒上限变体（真 hc 慢），这个函数在那个目标
+// 里没人调——按夹具的做法压住告警。
+#[allow(dead_code)]
 pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     for _ in 0..100 {
         if ok() {
@@ -243,6 +246,43 @@ pub fn bus_exe() -> PathBuf {
         panic!("找不到 bus：请用 cargo test --workspace 跑（它会把 workspace 的 bin 都编出来）");
     }
     path
+}
+
+/// herdr 插件设置的那段 TOML 文本：`command` 原样照抄给的插件程序，
+/// `detect = "HC_TERMINAL_ID"`、`hc = "hc"`、`ready_timeout = 5`、八个种类
+/// 齐备（kind 名是测试引用的名字，模式名的映射只在这里）、`params.start =
+/// ["--no-notify"]`；`extra_bus_toml` 原样接在末尾。真实 `hc` 的测试
+/// （tests/real_hc.rs）也用这一份——两组测试比的是同一种配置。
+pub fn herdr_config_text(plugin_command: &str, agent_dir: &str, extra_bus_toml: &str) -> String {
+    // TOML 基本字符串和 JSON 字符串用同一套转义，借用 serde_json 生成。
+    let quote = |text: &str| serde_json::to_string(text).expect("字符串转不成 TOML 字面量");
+    let exe = env!("CARGO_BIN_EXE_fake_agent");
+    let kinds = [
+        ("master", "master"),
+        ("worker", "worker"),
+        ("silent", "silent"),
+        ("blocked", "blocked"),
+        ("deaf", "deaf"),
+        ("busy", "busy-then-idle"),
+        ("exit_soon", "exit-soon"),
+        ("lurk", "lurk"),
+    ];
+    let mut text = format!(
+        "[plugin.herdr-core]\ncommand = [{}]\ndetect = \"HC_TERMINAL_ID\"\nhc = \"hc\"\nready_timeout = 5\n",
+        quote(plugin_command)
+    );
+    for (kind, mode) in kinds {
+        text.push_str(&format!(
+            "\n[plugin.herdr-core.agent.{kind}]\nsummary = {}\ncommand = [{}, {}, {}]\n",
+            quote(&format!("假 Agent：{kind}")),
+            quote(exe),
+            quote(mode),
+            quote(agent_dir),
+        ));
+    }
+    text.push_str("\n[plugin.herdr-core.params]\nstart = [\"--no-notify\"]\n");
+    text.push_str(extra_bus_toml);
+    text
 }
 
 /// e2e 串行闸：整个测试目标共用一把文件锁，[`Fixture::new`] 拿住、夹具
@@ -492,35 +532,7 @@ impl Fixture {
     /// 同上，但插件的 `command` 用调用方给的程序；
     /// [`Fixture::write_herdr_config_recording_pid`] 靠它换成小包装脚本。
     fn write_herdr_config_with_plugin(&self, plugin_command: &str, extra_bus_toml: &str) {
-        // TOML 基本字符串和 JSON 字符串用同一套转义，借用 serde_json 生成。
-        let quote = |text: &str| serde_json::to_string(text).expect("字符串转不成 TOML 字面量");
-        let exe = env!("CARGO_BIN_EXE_fake_agent");
-        let dir = self.agent_dir_str();
-        let kinds = [
-            ("master", "master"),
-            ("worker", "worker"),
-            ("silent", "silent"),
-            ("blocked", "blocked"),
-            ("deaf", "deaf"),
-            ("busy", "busy-then-idle"),
-            ("exit_soon", "exit-soon"),
-            ("lurk", "lurk"),
-        ];
-        let mut text = format!(
-            "[plugin.herdr-core]\ncommand = [{}]\ndetect = \"HC_TERMINAL_ID\"\nhc = \"hc\"\nready_timeout = 5\n",
-            quote(plugin_command)
-        );
-        for (kind, mode) in kinds {
-            text.push_str(&format!(
-                "\n[plugin.herdr-core.agent.{kind}]\nsummary = {}\ncommand = [{}, {}, {}]\n",
-                quote(&format!("假 Agent：{kind}")),
-                quote(exe),
-                quote(mode),
-                quote(&dir),
-            ));
-        }
-        text.push_str("\n[plugin.herdr-core.params]\nstart = [\"--no-notify\"]\n");
-        text.push_str(extra_bus_toml);
+        let text = herdr_config_text(plugin_command, &self.agent_dir_str(), extra_bus_toml);
         fs::write(self.home.join("config").join("config.toml"), text).expect("写不了 config.toml");
     }
 

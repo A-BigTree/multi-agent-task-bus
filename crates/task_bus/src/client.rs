@@ -5,7 +5,7 @@
 //! `run/start-error.json`，说明它没起来，把原因原样报出去。
 
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -207,22 +207,39 @@ fn start_daemon(paths: &Paths) -> Result<(), RpcError> {
 /// 找能 `serve` 的程序：生产里客户端就在 bus 进程里，直接用自己；测试里跑的
 /// 是测试二进制，cargo 把真的 `bus` 摆在上层的 `target/debug/bus`（`deps/`
 /// 里的 `bus-<哈希>` 可能是 `cargo test` 给 `main.rs` 编出来的测试壳，起不了
-/// 常驻进程），先找它；找不到再在同目录里找编出来的 `bus`（名字带哈希）兜底。
+/// 常驻进程），先找它；再在同目录里扫编出来的 `bus`（名字带哈希）兜底。CI
+/// 上（GitHub Actions 的 runner 镜像）lib 测试二进制还会被摆进
+/// `target/debug/build/task_bus/<哈希>/out/`——两个目录启发式在那里都落空，
+/// 所以最后用编译期的检出路径指到 `target/debug/bus`：那次编译就发生在同
+/// 一个检出的 target 目录里，CI 和本地都成立。
 fn daemon_program() -> Result<PathBuf, RpcError> {
     let exe = std::env::current_exe()
         .map_err(|error| RpcError::internal(format!("拿不到当前可执行文件：{error}")))?;
     if exe.file_name().and_then(|name| name.to_str()) == Some("bus") {
         return Ok(exe);
     }
-    let dir = exe
-        .parent()
-        .ok_or_else(|| RpcError::internal("可执行文件没有父目录"))?;
-    if let Some(parent) = dir.parent() {
-        let canonical = parent.join("bus");
-        if canonical.is_file() {
-            return Ok(canonical);
+    if let Some(dir) = exe.parent() {
+        if let Some(parent) = dir.parent() {
+            let canonical = parent.join("bus");
+            if canonical.is_file() {
+                return Ok(canonical);
+            }
+        }
+        if let Ok(found) = newest_bus_in(dir) {
+            return Ok(found);
         }
     }
+    let checked_out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/bus");
+    if checked_out.is_file() {
+        return Ok(checked_out);
+    }
+    Err(RpcError::internal(
+        "可执行文件的目录里找不到编出来的 bus 程序",
+    ))
+}
+
+/// 目录里编出来的 `bus`：名字是 `bus` 或 `bus-<哈希>`（不含点），取修改时间最新的。
+fn newest_bus_in(dir: &Path) -> Result<PathBuf, RpcError> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
     let entries = std::fs::read_dir(dir)
         .map_err(|error| RpcError::internal(format!("读不了目录 {}：{error}", dir.display())))?;
@@ -285,6 +302,44 @@ mod tests {
             "找到的是 {}",
             program.display()
         );
+    }
+
+    #[test]
+    fn the_newest_built_bus_wins_and_lookalikes_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("bus-find-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let touch = |path: &Path, seconds: u64| {
+            let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+            ))
+            .unwrap();
+        };
+        let write = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let old = write("bus-old");
+        touch(&old, 10);
+        let lookalike = write("bus-1.2"); // 带点，不是编出来的二进制
+        touch(&lookalike, 30);
+        let unrelated = write("other"); // 根本不是 bus
+        touch(&unrelated, 30);
+        let new = write("bus-new");
+        touch(&new, 20);
+        assert_eq!(newest_bus_in(&dir).unwrap(), new);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_without_a_built_bus_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("bus-find-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bus.d"), b"").unwrap(); // 带点
+        std::fs::write(dir.join("readme.md"), b"").unwrap();
+        assert!(newest_bus_in(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

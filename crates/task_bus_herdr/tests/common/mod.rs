@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -245,6 +245,26 @@ pub fn bus_exe() -> PathBuf {
     path
 }
 
+/// e2e 串行闸：整个测试目标共用一把文件锁，[`Fixture::new`] 拿住、夹具
+/// 收摊时释放。这些测试全是「拉起一堆进程、按毫秒级余量断言」的活儿
+/// （有的旋钮只留几百毫秒余量），并行跑会让机器塞满、余量击穿——一个个
+/// 来才稳。
+fn serial_lock() -> fs::File {
+    let path = std::env::temp_dir().join("task-bus-herdr-e2e-serial.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("开不了 e2e 串行闸");
+    loop {
+        match file.try_lock() {
+            Ok(()) => return file,
+            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+            Err(error) => panic!("e2e 串行闸锁不上：{error}"),
+        }
+    }
+}
+
 /// 一套隔离的测试环境：临时目录里放着 `bin/hc`（软链到假 hc）、假 hc 的
 /// 状态目录、fake_agent 的控制目录、`bus` 的 `TASK_BUS_HOME` 和工作目录；
 /// 外加一份子进程们共用的环境。Drop 时停掉 `bus` 常驻进程、收掉残留的
@@ -253,6 +273,8 @@ pub fn bus_exe() -> PathBuf {
 // 测试目标还用不到一批，先压住 dead_code 告警。
 #[allow(dead_code)]
 pub struct Fixture {
+    /// e2e 串行闸：活着就把别的测试挡在门外，Drop 时释放。
+    _serial: fs::File,
     /// 临时根目录，Drop 时自然删掉。
     root: TempDir,
     /// `bin/`：`hc` 软链在这里，插在 PATH 最前。
@@ -312,6 +334,7 @@ impl Fixture {
             ("FAKE_HC_STARTED_MS".to_owned(), "400".to_owned()),
         ]);
         Fixture {
+            _serial: serial_lock(),
             root,
             bin,
             hc_dir,
@@ -463,6 +486,12 @@ impl Fixture {
     /// `params.start = ["--no-notify"]`；`extra_bus_toml` 原样接在文件末尾。
     /// 得在第一次 `bus` 调用之前调——常驻进程只在启动时读一次配置。
     pub fn write_herdr_config(&self, extra_bus_toml: &str) {
+        self.write_herdr_config_with_plugin(env!("CARGO_BIN_EXE_bus-plugin-herdr"), extra_bus_toml);
+    }
+
+    /// 同上，但插件的 `command` 用调用方给的程序；
+    /// [`Fixture::write_herdr_config_recording_pid`] 靠它换成小包装脚本。
+    fn write_herdr_config_with_plugin(&self, plugin_command: &str, extra_bus_toml: &str) {
         // TOML 基本字符串和 JSON 字符串用同一套转义，借用 serde_json 生成。
         let quote = |text: &str| serde_json::to_string(text).expect("字符串转不成 TOML 字面量");
         let exe = env!("CARGO_BIN_EXE_fake_agent");
@@ -479,7 +508,7 @@ impl Fixture {
         ];
         let mut text = format!(
             "[plugin.herdr-core]\ncommand = [{}]\ndetect = \"HC_TERMINAL_ID\"\nhc = \"hc\"\nready_timeout = 5\n",
-            quote(env!("CARGO_BIN_EXE_bus-plugin-herdr"))
+            quote(plugin_command)
         );
         for (kind, mode) in kinds {
             text.push_str(&format!(
@@ -493,6 +522,44 @@ impl Fixture {
         text.push_str("\n[plugin.herdr-core.params]\nstart = [\"--no-notify\"]\n");
         text.push_str(extra_bus_toml);
         fs::write(self.home.join("config").join("config.toml"), text).expect("写不了 config.toml");
+    }
+
+    /// 和 [`Fixture::write_herdr_config`]（空尾巴）同一份配置，但插件的
+    /// `command` 换成一个先记进程号再 `exec` 插件本体的小包装脚本：脚本写
+    /// 进夹具目录、加执行位 0o755，总线每次（重）拉插件都会刷新
+    /// `<hc_dir>/plugin.pid`——测试靠它精准杀掉自己那个插件进程，不误伤
+    /// 别的进程。
+    pub fn write_herdr_config_recording_pid(&self) {
+        let wrapper = self.root.path().join("plugin-wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec '{}' \"$@\"\n",
+                self.hc_dir.join("plugin.pid").display(),
+                env!("CARGO_BIN_EXE_bus-plugin-herdr"),
+            ),
+        )
+        .expect("写不了插件包装脚本");
+        let mut perms = fs::metadata(&wrapper)
+            .expect("刚写好的包装脚本不见了")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&wrapper, perms).expect("给包装脚本加不了执行位");
+        let command = wrapper.display().to_string();
+        self.write_herdr_config_with_plugin(&command, "");
+    }
+
+    /// 读 `<hc_dir>/plugin.pid`（包装脚本记下的插件进程号）并解析。
+    pub fn read_plugin_pid(&self) -> u32 {
+        let text = fs::read_to_string(self.hc_dir.join("plugin.pid")).expect("读不了 plugin.pid");
+        text.trim().parse().expect("plugin.pid 里不是进程号")
+    }
+
+    /// `/bin/kill -9 <pid>`；进程已经没了之类的错误一律忽略。
+    pub fn kill_pid(&self, pid: u32) {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", &pid.to_string()])
+            .output();
     }
 
     /// 直接往 state.json 塞一条外部终端（无 holder、无 pid、labels 空、

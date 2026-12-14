@@ -180,6 +180,19 @@ impl ConnHandle {
 
     /// 发一条请求，等带着它自己 `id` 的回复。连接断了或者超时都算不可用。
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.call_with_timeout(method, params, call_timeout()).await
+    }
+
+    /// 同上，超时由调用方给：握手用它拿自己的 10 秒预算，不吃
+    /// `BUS_PLUGIN_TIMEOUT_MS`——那个旋钮管的是业务调用（start、deliver
+    /// 这些），握手是拉起的基础步骤，旋钮调得再小也不该让插件连握手都
+    /// 完不成（设计：握手以 10 秒为限）。
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
         let (waiter, receiver) = oneshot::channel();
         let (id, line) = {
             let mut table = self.shared.table.lock().expect("调用表的锁没被毒");
@@ -202,7 +215,7 @@ impl ConnHandle {
             table.waiting.remove(&id);
             return Err(unavailable(&self.plugin, "连接已经关了，调用发不出去"));
         }
-        match tokio::time::timeout(call_timeout(), receiver).await {
+        match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => reply,
             // 挂在表上的位置随连接一起没了，回复不会再有。
             Ok(Err(_)) => Err(unavailable(&self.plugin, "连接断了，调用没有回音")),
@@ -592,7 +605,7 @@ impl Launch {
         })
         .map_err(|error| format!("hello 编不出来：{error}"))?;
         let reply = conn
-            .call("hello", params)
+            .call_with_timeout("hello", params, HANDSHAKE_TIMEOUT)
             .await
             .map_err(|error| error.to_string())?;
         let hello: HelloOk = serde_json::from_value(reply)

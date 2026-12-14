@@ -1186,6 +1186,30 @@ fn a_launch_cut_off_by_a_crash_is_resolved_by_probing() {
 }
 
 #[test]
+fn a_launch_stuck_under_an_unavailable_plugin_is_closed_out() {
+    let mut s = Session::new();
+    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.set_env("BUS_RESTART_MS", "100");
+    s.config("crash-and-stay-down");
+    std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
+    s.as_terminal(Some("t1"));
+    assert_eq!(
+        s.err(&["agent", "create", "echo", "--cwd", "/repo"]).1["kind"],
+        "unavailable"
+    );
+    assert_eq!(s.json(&["agent", "ls", "--json"])[1]["state"], "starting");
+    wait_until("插件不可用之后拉起中的记录收口", || {
+        s.json(&["agent", "ls", "--json"])[1]["state"] == "gone"
+    });
+    let a = s.json(&["agent", "ls", "--json"]);
+    assert_eq!(a[1]["gone_reason"], "插件不可用，拉起没有完成");
+    assert_eq!(
+        s.json(&["server", "status"])["plugins"][0]["state"],
+        "unavailable"
+    );
+}
+
+#[test]
 fn a_launch_that_never_happened_leaves_a_gone_record() {
     let mut s = Session::new();
     s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");

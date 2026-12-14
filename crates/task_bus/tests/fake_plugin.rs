@@ -17,6 +17,9 @@
 //! - `crash-once`：第一次启动时登记完就退出，留下记号文件；之后和 `ok` 一样。
 //! - `crash-after-start`：第一次收到 `start` 时先把实例记进 `started`，
 //!   然后不回话直接退出；被重新拉起后和 `ok` 一样。
+//! - `crash-and-stay-down`：第一次收到 `start` 时先把实例记进 `started`、
+//!   留下记号文件 `crashed-start`，然后不回话直接退出；被重新拉起后
+//!   握手回协议 99，这次握手也过不去，插件从此不可用。
 //! - `die-before-hello`：一启动就退出，不读输入，握手必然失败。
 //! - `hang-start`、`hang-deliver`：对应的请求永远不回。
 //! - `slow-start`：和 `ok` 一样，另外 `start` 先睡 `FAKE_PLUGIN_SLOW_MS`
@@ -44,9 +47,21 @@ fn main() {
     match mode.as_str() {
         // die-before-hello：一启动就退出，不读输入，握手必然失败。
         "die-before-hello" => std::process::exit(0),
-        "ok" | "bad-version" | "bad-version-exit" | "fail-start" | "blocked" | "swallow"
-        | "gone-on-file" | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver"
-        | "noisy" | "slow-start" | "slow-start-late" => {
+        "ok"
+        | "bad-version"
+        | "bad-version-exit"
+        | "fail-start"
+        | "blocked"
+        | "swallow"
+        | "gone-on-file"
+        | "crash-once"
+        | "crash-after-start"
+        | "crash-and-stay-down"
+        | "hang-start"
+        | "hang-deliver"
+        | "noisy"
+        | "slow-start"
+        | "slow-start-late" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
             }
@@ -57,7 +72,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、die-before-hello、noisy、slow-start、slow-start-late"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、crash-and-stay-down、hang-start、hang-deliver、die-before-hello、noisy、slow-start、slow-start-late"
             );
             std::process::exit(2);
         }
@@ -189,11 +204,16 @@ fn watch_gone() {
 fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
     match method {
         "hello" => {
-            let protocol = if mode == "bad-version" || mode == "bad-version-exit" {
+            let mut protocol = if mode == "bad-version" || mode == "bad-version-exit" {
                 99
             } else {
                 1
             };
+            // crash-and-stay-down：第一次已经退过（记号在），再被拉起就回
+            // 协议 99，这次握手也过不去，插件从此标成不可用。
+            if mode == "crash-and-stay-down" && !read_state("crashed-start").trim().is_empty() {
+                protocol = 99;
+            }
             Ok(json!({
                 "protocol": protocol,
                 "detect": {"id_env": "HC_TERMINAL_ID", "env": []},
@@ -217,6 +237,12 @@ fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
                 // crash-after-start：实例记下了，回话不发了，进程直接退；
                 // 再被拉起就和 ok 一样。
                 if mode == "crash-after-start" && read_state("crashed-start").trim().is_empty() {
+                    append_state("crashed-start", "1");
+                    std::process::exit(0);
+                }
+                // crash-and-stay-down：同样先把实例记下、退出去（留记号）；
+                // 再被拉起握手回协议 99（看 hello 那一臂），这次拉起成不了。
+                if mode == "crash-and-stay-down" && read_state("crashed-start").trim().is_empty() {
                     append_state("crashed-start", "1");
                     std::process::exit(0);
                 }

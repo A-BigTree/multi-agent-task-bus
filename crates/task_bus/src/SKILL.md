@@ -34,7 +34,10 @@
 
 `--json` 后的字段：数组，每项同 `bus agent create` 的返回；`origin` 是
 `joined`（自己加进来的）或 `created`（总线拉起的），`busy` 表示手上
-有没有正在干的活，`gone_reason` 是不在的原因。
+有没有正在干的活，`gone_reason` 是不在的原因。插件起不来时，它名下
+拉起中的记录会在对账时标成 `gone`，`gone_reason` 是「插件不可用，拉起
+没有完成」；实例若其实起来了，用 `hc ls --all --label task-bus=<编号>`
+找到后手停。
 
 ## bus agent kinds
 

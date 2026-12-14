@@ -970,15 +970,24 @@ impl Core {
         Ok(())
     }
 
+    /// 插件这次拉起没成、标成了不可用（宿主的 [`Incoming::Unavailable`]
+    /// 触发）：记一笔日志，然后把账对回现实——它名下拉起中的记录会在
+    /// 对账时收口（[`Core::reconcile`]）。
+    pub async fn on_unavailable(&self, plugin: &str) -> Result<(), Error> {
+        tracing::info!(plugin = %plugin, "插件不可用，对一遍账");
+        self.reconcile().await
+    }
+
     /// 对账（设计第 10.4 节「对外动作之前先记账」的逆操作——把账对回现实）。
-    /// 常驻进程启动时和每个插件重启之后调。
+    /// 常驻进程启动时、每个插件重启之后和插件标成不可用时调。
     ///
     /// 对每个就绪的插件，把它名下没标 gone 的实例（含没有运行时 ID 的
     /// 拉起中）一次性交给 `probe`；回来说不在的走 [`flow::instance_gone`]
     /// （原因「实例不在了」），还在而账上缺运行时 ID 的补上、停在拉起中的
     /// 转空闲。配置里已经没有的插件，名下实例一律标 gone（原因「插件已
-    /// 移除」）。最后给每个活实例跑一遍 [`Core::pump`]，把没送到的话补上。
-    /// probe 只读不记账，回来统一在写锁里落账。
+    /// 移除」）；插件不可用的，它名下拉起中的记录标 gone（原因「插件不可
+    /// 用，拉起没有完成」）。最后给每个活实例跑一遍 [`Core::pump`]，把
+    /// 没送到的话补上。probe 只读不记账，回来统一在写锁里落账。
     pub async fn reconcile(&self) -> Result<(), Error> {
         let s = self.store.snapshot().await?;
         let mut probed: Vec<(String, ProbeOk)> = Vec::new();
@@ -1026,6 +1035,19 @@ impl Core {
                 a.state != AgentState::Gone && !self.config.plugin.contains_key(&a.runtime)
             }) {
                 changes.extend(flow::instance_gone(&s, a.id, "插件已移除", now));
+            }
+            // 不可用的插件：它名下拉起中的记录收口——拉起没有完成，标 gone；
+            // 实例若其实起来了，等插件回来 probe 时对上。
+            for a in s.agents.values().filter(|a| {
+                a.state == AgentState::Starting
+                    && self.plugins.state(&a.runtime) == PluginState::Unavailable
+            }) {
+                changes.extend(flow::instance_gone(
+                    &s,
+                    a.id,
+                    "插件不可用，拉起没有完成",
+                    now,
+                ));
             }
             for (plugin, ok) in &probed {
                 for instance in &ok.gone {

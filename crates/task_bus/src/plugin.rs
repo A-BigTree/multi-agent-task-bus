@@ -73,6 +73,8 @@ pub enum Incoming {
     },
     /// 插件进程退出了。
     Exited { plugin: String },
+    /// 插件这次拉起没成，标成了不可用，这次启动不再重试。
+    Unavailable { plugin: String },
 }
 
 /// 插件调不上的时候统一给的错误。
@@ -673,15 +675,27 @@ impl Launch {
         Ok(conn)
     }
 
-    /// 握手出岔子：标成 unavailable，这次启动不再重试。
+    /// 握手出岔子：标成 unavailable，这次启动不再重试。真把条目从
+    /// `starting` 改成 `unavailable` 才发 [`Incoming::Unavailable`]——
+    /// 条目已经不在 starting（进程退出先把它标成了 down 之类）就不发，
+    /// 别让对账多跑冤枉路。
     fn give_up(&self, why: &str) {
         tracing::warn!(plugin = %self.name, why = %why, "插件用不了，标成 unavailable");
-        let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
-        if let Some(entry) = plugins.get_mut(&self.name)
-            && entry.state == PluginState::Starting
+        let mut transferred = false;
         {
-            entry.state = PluginState::Unavailable;
-            entry.conn = None;
+            let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
+            if let Some(entry) = plugins.get_mut(&self.name)
+                && entry.state == PluginState::Starting
+            {
+                entry.state = PluginState::Unavailable;
+                entry.conn = None;
+                transferred = true;
+            }
+        }
+        if transferred {
+            let _ = self.incoming.send(Incoming::Unavailable {
+                plugin: self.name.clone(),
+            });
         }
     }
 }

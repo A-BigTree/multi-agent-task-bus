@@ -1124,3 +1124,35 @@ fn a_handshake_that_failed_is_not_restarted_when_its_process_exits() {
         "插件进程没有被重新拉起"
     );
 }
+
+#[test]
+fn the_whole_scenario_from_the_design_runs_end_to_end() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok"); // 1 到 3：主控被登记成 r1，建 Agent 得到 r2
+    assert_eq!(s.json(&["agent", "ls", "--json"])[0]["id"], "r1");
+    let j = s.json(&[
+        "task",
+        "add",
+        "写接口",
+        "--summary",
+        "给订单模块补齐增删改查的 REST 接口",
+        "--to",
+        &r2,
+    ]);
+    assert_eq!(j["id"], "j1"); // 4. 建任务并派发
+    wait_until("通知送达", || deliver_count(&s) == 1); // 5. 插件送达通知，执行者领取并申报
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(
+        Some("t2"),
+        &["task", "report", "j1", "done", "--result", "接口写好了"],
+    );
+    let r = s.json(&["wait"]); // 6. 主控等到结果
+    assert_eq!(
+        (
+            r["reason"].as_str().unwrap(),
+            r["tasks"][0]["id"].as_str().unwrap()
+        ),
+        ("news", "j1")
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["result"], "接口写好了");
+}

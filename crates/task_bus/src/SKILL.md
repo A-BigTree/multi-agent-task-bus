@@ -212,7 +212,7 @@ Agent 的事：操作者和自己加进来的终端领不了（`usage`，退出�
 
 `--json` 后的字段：`pid`（常驻进程号）、`uptime_ms`（已运行毫秒数）、
 `version`（总线版本）、`plugins`（数组，每项是插件名 `name` 和状态
-`state`；状态有 ready、unavailable、down）。
+`state`；状态有 starting、ready、unavailable、down）。
 
 ## bus server stop
 

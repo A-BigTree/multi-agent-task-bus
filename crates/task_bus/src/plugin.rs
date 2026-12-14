@@ -626,14 +626,22 @@ impl Launch {
         tokio::spawn(async move {
             let status = child.wait().await;
             tracing::warn!(plugin = %name, status = ?status, "插件进程退出");
-            let mut plugins = inner.plugins.lock().expect("插件表的锁没被毒");
-            if let Some(entry) = plugins.get_mut(&name)
-                && matches!(entry.state, PluginState::Starting | PluginState::Ready)
-            {
-                entry.state = PluginState::Down;
+            // 只有活过的进程（拉起中/就绪）死了才算「退出」：握手失败定成
+            // unavailable 的，死了也不发消息、不重启（任务 7 的裁定）。
+            let exited = {
+                let mut plugins = inner.plugins.lock().expect("插件表的锁没被毒");
+                if let Some(entry) = plugins.get_mut(&name)
+                    && matches!(entry.state, PluginState::Starting | PluginState::Ready)
+                {
+                    entry.state = PluginState::Down;
+                    true
+                } else {
+                    false
+                }
+            };
+            if exited {
+                let _ = incoming.send(Incoming::Exited { plugin: name });
             }
-            drop(plugins);
-            let _ = incoming.send(Incoming::Exited { plugin: name });
         });
         Ok(conn)
     }

@@ -6,6 +6,8 @@
 //!
 //! - `ok`：规规矩矩的插件。
 //! - `bad-version`：握手回协议 99，握手过不去。
+//! - `bad-version-exit`：握手回协议 99 然后进程退出；每被拉起一次就往
+//!   `launched` 记一行，断言重启次数用。
 //! - `fail-start`：`start` 一律回 `spawn_failed`。
 //! - `blocked`：`deliver` 一律回 `blocked`（Agent 在等人点权限）。
 //! - `swallow`：`deliver` 回成功，但什么都不记。
@@ -34,16 +36,20 @@ fn main() {
         std::process::exit(0);
     };
     match mode.as_str() {
-        "ok" | "bad-version" | "fail-start" | "blocked" | "swallow" | "gone-on-file"
-        | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver" | "noisy" => {
+        "ok" | "bad-version" | "bad-version-exit" | "fail-start" | "blocked" | "swallow"
+        | "gone-on-file" | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver"
+        | "noisy" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
+            }
+            if mode == "bad-version-exit" {
+                append_state("launched", "1");
             }
             serve(&mode);
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy"
             );
             std::process::exit(2);
         }
@@ -79,6 +85,10 @@ fn serve(mode: &str) {
         };
         if write_line(&reply).is_err() {
             break;
+        }
+        // bad-version-exit：握手注定过不去，回完就走。
+        if mode == "bad-version-exit" && method == "hello" {
+            std::process::exit(0);
         }
         // noisy：start 回两次（第二条找不到等它的人），再报一条不认识的实例没了。
         if mode == "noisy" && method == "start" {
@@ -154,7 +164,11 @@ fn watch_gone() {
 fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
     match method {
         "hello" => {
-            let protocol = if mode == "bad-version" { 99 } else { 1 };
+            let protocol = if mode == "bad-version" || mode == "bad-version-exit" {
+                99
+            } else {
+                1
+            };
             Ok(json!({
                 "protocol": protocol,
                 "detect": {"id_env": "HC_TERMINAL_ID", "env": []},

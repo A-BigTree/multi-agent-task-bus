@@ -1103,3 +1103,24 @@ fn late_and_duplicate_messages_are_ignored() {
     );
     assert!(s.root().join("home/logs/bus.log").exists());
 }
+
+#[test]
+fn a_handshake_that_failed_is_not_restarted_when_its_process_exits() {
+    let mut s = Session::new();
+    s.set_env("BUS_RESTART_MS", "200");
+    s.config("bad-version-exit");
+    let first = s.json(&["server", "status"]);
+    assert_eq!(first["plugins"][0]["state"], "unavailable");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let second = s.json(&["server", "status"]);
+    assert_eq!(second["pid"], first["pid"], "常驻进程自己没重启");
+    assert_eq!(
+        second["plugins"][0]["state"], "unavailable",
+        "握手失败的插件不重启"
+    );
+    assert_eq!(
+        s.read("launched").lines().count(),
+        1,
+        "插件进程没有被重新拉起"
+    );
+}

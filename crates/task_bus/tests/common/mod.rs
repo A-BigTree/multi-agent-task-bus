@@ -336,42 +336,11 @@ impl Drop for Session {
     }
 }
 
-/// 在 `current_exe()` 的目录里找名字以 `fake_plugin-` 开头的文件：
-/// cargo 把测试可执行文件编进 `deps/`，名字带哈希。
+/// 假插件的可执行文件：cargo 为集成测试把包里的 bin 都编好，编译期就能
+/// 拿到绝对路径（`CARGO_BIN_EXE_fake_plugin`），不依赖测试二进制自己的目录
+/// 布局——CI 会把测试二进制摆进 `target/debug/build/…/out/`。
 pub fn fake_plugin_exe() -> PathBuf {
-    let dir = current_exe_dir();
-    newest_match(&dir, "fake_plugin-")
-        .expect("可执行文件的目录里找不到 fake_plugin-<哈希>；先编译一遍测试")
-}
-
-/// 目录里名字以 `prefix` 开头、不带扩展名的文件里挑最新的一份。
-fn newest_match(dir: &Path, prefix: &str) -> Option<PathBuf> {
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).ok()? {
-        let path = entry.ok()?.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !name.starts_with(prefix) || name.contains('.') || !path.is_file() {
-            continue;
-        }
-        let modified = path
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if newest.as_ref().is_none_or(|(time, _)| modified >= *time) {
-            newest = Some((modified, path));
-        }
-    }
-    newest.map(|(_, path)| path)
-}
-
-fn current_exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .expect("拿不到当前可执行文件")
-        .parent()
-        .expect("可执行文件没有父目录")
-        .to_path_buf()
+    PathBuf::from(env!("CARGO_BIN_EXE_fake_plugin"))
 }
 
 /// 最多等 10 秒，条件一直不成立就带上 `what` 失败。

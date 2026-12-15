@@ -254,6 +254,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_protocol_document_includes_the_paper_check_for_both_hypothetical_plugins() {
+        let doc = include_str!("../../../docs/references/plugin-protocol.md");
+        let tail = doc
+            .split("## 纸面检验")
+            .nth(1)
+            .expect("缺少「纸面检验」一节");
+        for needle in [
+            "本地命令",
+            "Herdr Desktop",
+            "identify",
+            "start",
+            "deliver",
+            "stop",
+            "probe",
+            "register",
+            "gone",
+        ] {
+            assert!(tail.contains(needle), "纸面检验缺少 {needle}");
+        }
+    }
+
+    #[test]
     fn every_example_in_the_protocol_document_parses_with_this_implementation() {
         let doc = include_str!("../../../docs/references/plugin-protocol.md");
         let mut seen = BTreeSet::new();

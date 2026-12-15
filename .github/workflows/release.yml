@@ -20,8 +20,22 @@ permissions:
   contents: write
 
 jobs:
+  guard:
+    name: 标签必须已在 master 上（先合并 PR，再打标签）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          git fetch --no-tags origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::标签指向的提交不在 master 上。请先合并 PR，再在 master 上打标签。"
+            exit 1
+          fi
+          echo "标签已在 master 上，继续发布。"
+
   build:
     name: build ${{ matrix.target }}
+    needs: guard
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

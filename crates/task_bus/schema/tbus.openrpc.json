@@ -17,12 +17,20 @@
       "AgentCreateParams": {
         "description": "`agent.create` 的参数。",
         "properties": {
+          "args": {
+            "default": [],
+            "description": "拉起时接在种类命令后面的参数，按先后排。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "cwd": {
             "description": "工作目录，必须给。",
             "type": "string"
           },
           "kind": {
-            "description": "要建的种类，`bus agent kinds` 里列的。",
+            "description": "要建的种类，`tbus agent kinds` 里列的。",
             "type": "string"
           },
           "name": {
@@ -335,6 +343,179 @@
           }
         ]
       },
+      "ReqCounts": {
+        "description": "一个需求下全部后代按状态的计数。",
+        "properties": {
+          "cancelled": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "done": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "lost": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "open": {
+            "description": "还没结束的。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "description": "全部后代的数量，不含需求自己。",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "open",
+          "done",
+          "failed",
+          "lost",
+          "cancelled"
+        ],
+        "type": "object"
+      },
+      "ReqInitParams": {
+        "description": "`req.init` 的参数：建一条需求，并指定它的调度 Agent。",
+        "properties": {
+          "args": {
+            "default": [],
+            "description": "新拉调度 Agent 时接在种类命令后面的参数，按先后排。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "新拉调度 Agent 时的工作目录，这时必须给。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "需求的全文。命令行从 `--description-file` 读进来送上。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "新拉调度 Agent 时给人看的名字。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin": {
+            "description": "新拉调度 Agent 时用哪个插件。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduler": {
+            "description": "调度 Agent：`self` 是调用方自己，`r<n>` 是已有的 Agent，其余当成种类名\n新拉一个。",
+            "type": "string"
+          },
+          "summary": {
+            "description": "给 Agent 看的简述。",
+            "type": "string"
+          },
+          "title": {
+            "description": "需求的标题。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "summary",
+          "scheduler"
+        ],
+        "type": "object"
+      },
+      "ReqInitResult": {
+        "description": "`req.init` 的回答：需求本身和它的调度 Agent。",
+        "properties": {
+          "scheduler": {
+            "$ref": "#/components/schemas/AgentView"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskView"
+          }
+        },
+        "required": [
+          "task",
+          "scheduler"
+        ],
+        "type": "object"
+      },
+      "ReqListParams": {
+        "description": "`req.list` 的参数。",
+        "type": "object"
+      },
+      "ReqView": {
+        "description": "一条需求（`type` 是 `req` 的根任务）的线上形状。",
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/ReqCounts",
+            "description": "全部后代按状态的计数。"
+          },
+          "create_time": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ended_time": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "`j1` 这样的地址。",
+            "type": "string"
+          },
+          "scheduler": {
+            "description": "调度 Agent 的地址，需求没有被持有没有就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "update_time": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "summary",
+          "state",
+          "counts",
+          "create_time",
+          "update_time"
+        ],
+        "type": "object"
+      },
       "StatusParams": {
         "description": "`server.status` 的参数。",
         "type": "object"
@@ -393,6 +574,14 @@
             "description": "任务的全文。命令行从 `--description-file` 读进来送上；\n直接调方法的把文字放这里。",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "silent_timeout": {
+            "description": "这条任务多久没有上报就提醒上级，分钟；不给就用配置的默认值。",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -471,6 +660,11 @@
             "description": "结果被上级取走了没有。",
             "type": "boolean"
           },
+          "create_time": {
+            "description": "创建的时刻，毫秒。",
+            "format": "int64",
+            "type": "integer"
+          },
           "delivered": {
             "description": "通知送到了没有。",
             "type": "boolean"
@@ -491,6 +685,14 @@
           "ended": {
             "description": "到没到终态。",
             "type": "boolean"
+          },
+          "ended_time": {
+            "description": "结束的时刻，毫秒；没结束是 `null`。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "events": {
             "description": "状态流转记录。",
@@ -524,10 +726,32 @@
               "null"
             ]
           },
+          "requirement": {
+            "description": "所属需求的地址，没有就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "result": {
             "description": "Agent 交回来的结果，还没交就是没有。",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "scheduler": {
+            "description": "所属需求的调度 Agent 的地址；需求没有被持有没有就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "silent_timeout": {
+            "description": "这条任务的静默时限，分钟；没有按任务指定过就是 `null`。",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -541,6 +765,15 @@
           },
           "title": {
             "type": "string"
+          },
+          "type": {
+            "description": "`task` 或 `req`。",
+            "type": "string"
+          },
+          "update_time": {
+            "description": "最近一次更新的时刻，毫秒。",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
@@ -553,6 +786,10 @@
           "delivered",
           "ended",
           "collected",
+          "type",
+          "create_time",
+          "update_time",
+          "notes",
           "blocked_by",
           "notes",
           "events"
@@ -565,6 +802,14 @@
           "id": {
             "description": "要派的任务，`j1` 这样的地址。",
             "type": "string"
+          },
+          "silent_timeout": {
+            "description": "这条任务多久没有上报就提醒上级，分钟；不给就用配置的默认值。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "to": {
             "description": "派给哪个 Agent，`r2` 这样的地址。",
@@ -581,10 +826,12 @@
         "description": "`task.get` 的参数：`id` 是 `j1` 这样的地址。",
         "properties": {
           "description": {
+            "default": false,
             "description": "连全文一起给。",
             "type": "boolean"
           },
           "events": {
+            "default": false,
             "description": "连状态流转记录一起给。",
             "type": "boolean"
           },
@@ -594,9 +841,7 @@
           }
         },
         "required": [
-          "id",
-          "description",
-          "events"
+          "id"
         ],
         "type": "object"
       },
@@ -604,8 +849,31 @@
         "description": "`task.list` 的参数。",
         "properties": {
           "all": {
+            "default": false,
             "description": "连已经结束的也列上。",
             "type": "boolean"
+          },
+          "assignee": {
+            "description": "只列派给这个 Agent 的任务，`r2` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "req": {
+            "description": "只列属于这个需求的任务，`j1` 这样的地址。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "states": {
+            "default": [],
+            "description": "只列这些状态的任务，可以给多个。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "under": {
             "description": "只列这个任务的子树，`j1` 这样的地址。",
@@ -615,9 +883,6 @@
             ]
           }
         },
-        "required": [
-          "all"
-        ],
         "type": "object"
       },
       "TaskNextParams": {
@@ -713,6 +978,11 @@
             "description": "结果被上级取走了没有。",
             "type": "boolean"
           },
+          "create_time": {
+            "description": "创建的时刻，毫秒。",
+            "format": "int64",
+            "type": "integer"
+          },
           "delivered": {
             "description": "通知送到了没有。",
             "type": "boolean"
@@ -728,9 +998,22 @@
             "description": "到没到终态。",
             "type": "boolean"
           },
+          "ended_time": {
+            "description": "结束的时刻，毫秒；没结束是 `null`。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "id": {
             "description": "`j1` 这样的地址。",
             "type": "string"
+          },
+          "notes": {
+            "description": "附注的条数。",
+            "format": "int64",
+            "type": "integer"
           },
           "owner": {
             "description": "创建者的地址，操作者建的就是没有。",
@@ -746,6 +1029,28 @@
               "null"
             ]
           },
+          "requirement": {
+            "description": "所属需求的地址，没有就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduler": {
+            "description": "所属需求的调度 Agent 的地址；需求没有被持有没有就是没有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "silent_timeout": {
+            "description": "这条任务的静默时限，分钟；没有按任务指定过就是 `null`。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "state": {
             "description": "`waiting`、`ready`、`queued`、`running`、`blocked`、`done`、`failed`、\n`lost`、`cancelled`。",
             "type": "string"
@@ -756,6 +1061,15 @@
           },
           "title": {
             "type": "string"
+          },
+          "type": {
+            "description": "`task` 或 `req`。",
+            "type": "string"
+          },
+          "update_time": {
+            "description": "最近一次更新的时刻，毫秒。",
+            "format": "int64",
+            "type": "integer"
           }
         },
         "required": [
@@ -767,65 +1081,11 @@
           "attempt",
           "delivered",
           "ended",
-          "collected"
-        ],
-        "type": "object"
-      },
-      "TaskWaitParams": {
-        "description": "`task.wait` 的参数：等范围内的任务出现需要调用方处理的事。",
-        "properties": {
-          "tasks": {
-            "default": [],
-            "description": "只等点名的这几条，`j1` 这样的地址；给了就不管 `--under`。",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "timeout": {
-            "description": "最多等多少秒；不给就读配置（缺省 180）。",
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "under": {
-            "description": "只等这个任务的子树（不含它自己），`j1` 这样的地址。",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "WaitResult": {
-        "description": "`bus wait` 的回答：为什么回、范围里的任务都在什么状态、哪些需要\n调用方处理。",
-        "properties": {
-          "actions": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "需要调用方处理的：任务地址 → [`action_of`] 给的原因。",
-            "type": "object"
-          },
-          "reason": {
-            "description": "`news` 是有要处理的；`settled` 是范围里没有还开着的任务了；\n`timeout` 是等到了点，算一次签到，不是失败。",
-            "type": "string"
-          },
-          "tasks": {
-            "description": "范围里的任务，按编号升序。",
-            "items": {
-              "$ref": "#/components/schemas/TaskView"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "reason",
-          "tasks",
-          "actions"
+          "collected",
+          "type",
+          "create_time",
+          "update_time",
+          "notes"
         ],
         "type": "object"
       }
@@ -1160,7 +1420,116 @@
       }
     },
     {
-      "description": "建一条任务：标题、简述，可选全文、父任务、前置；带 to 的建好就派。",
+      "description": "建一条需求并指定它的调度 Agent：self 是调用方自己，r<n> 是已有的 Agent，种类名是新拉一个。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "usage"
+          },
+          "message": "usage"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "not_dispatchable"
+          },
+          "message": "not_dispatchable"
+        }
+      ],
+      "name": "req.init",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ReqInitParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ReqInitResult"
+        }
+      }
+    },
+    {
+      "description": "范围内的需求，每条带全部后代按状态的计数。",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "hint": "",
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        }
+      ],
+      "name": "req.list",
+      "params": [
+        {
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ReqListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ReqView"
+          },
+          "type": "array"
+        }
+      }
+    },
+    {
+      "description": "建一条任务：标题、简述，可选全文、父任务、前置、静默时限；带 to 的建好就派。",
       "errors": [
         {
           "code": -32602,
@@ -1213,7 +1582,7 @@
       }
     },
     {
-      "description": "把任务派给一个 Agent：通知送过去，它领取之后开始干。",
+      "description": "把任务派给一个 Agent：通知送过去，它领取之后开始干；可以顺便指定静默时限。",
       "errors": [
         {
           "code": -32602,
@@ -1343,7 +1712,7 @@
       }
     },
     {
-      "description": "自己范围里的任务，默认只列没结束的。",
+      "description": "自己范围里的任务，默认只列没结束的；可以按所属需求、状态、执行方筛选。",
       "errors": [
         {
           "code": -32602,
@@ -1630,51 +1999,6 @@
             "$ref": "#/components/schemas/NoteView"
           },
           "type": "array"
-        }
-      }
-    },
-    {
-      "description": "等范围内的任务出现需要调用方处理的事，或者到点签到。",
-      "errors": [
-        {
-          "code": -32602,
-          "data": {
-            "hint": "",
-            "kind": "invalid_params"
-          },
-          "message": "invalid_params"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "hint": "",
-            "kind": "not_found"
-          },
-          "message": "not_found"
-        },
-        {
-          "code": -32000,
-          "data": {
-            "hint": "",
-            "kind": "unavailable"
-          },
-          "message": "unavailable"
-        }
-      ],
-      "name": "task.wait",
-      "params": [
-        {
-          "name": "params",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/TaskWaitParams"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/WaitResult"
         }
       }
     }

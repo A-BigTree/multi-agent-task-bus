@@ -128,6 +128,9 @@ pub struct StartParams {
     pub kind: String,
     pub name: String,
     pub cwd: String,
+    /// 创建时给的参数，插件接在种类命令后面。
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }

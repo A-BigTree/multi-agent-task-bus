@@ -4,21 +4,24 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::Error;
 
-/// 等 Agent 空闲的默认秒数。
-const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 180;
+/// 任务多久没有上报就算静默的默认分钟数。
+const DEFAULT_SILENT_TIMEOUT_MIN: u64 = 30;
+/// 结果通知送达后，上级多久没取走就再通知一次的默认分钟数。
+const DEFAULT_RENOTIFY_TIMEOUT_MIN: u64 = 5;
 
-/// `[bus]` 段：总线自己的设置。
+/// `[tbus]` 段：总线自己的设置。
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct BusConfig {
-    /// 派工后等 Agent 空闲的秒数，缺省 180。
-    wait_timeout: Option<u64>,
+    /// 任务多久没有上报就提醒上级的默认分钟数，缺省 30；任务可以自己覆盖。
+    silent_timeout: Option<u64>,
+    /// 结果通知送达后，上级多久没取走就再通知一次的分钟数，缺省 5。
+    renotify_timeout: Option<u64>,
 }
 
 /// `[plugin.<名字>]` 段：一个插件怎么拉起、带什么设置。
@@ -68,15 +71,20 @@ fn to_json(value: &toml::Value) -> Value {
     }
 }
 
-/// 总线配置：`[bus]` 一段，`[plugin.<名字>]` 每个插件一段。
+/// 总线配置：`[tbus]` 一段，`[plugin.<名字>]` 每个插件一段。
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct Config {
     /// 总线自己的设置，没有就是默认。
     #[serde(default)]
-    pub bus: BusConfig,
+    pub tbus: BusConfig,
     /// 各插件的段，名字是键。
     #[serde(default)]
     pub plugin: BTreeMap<String, PluginConfig>,
+}
+
+/// 配置里的分钟数换成毫秒；没配就用默认值。
+fn minutes_ms(minutes: Option<u64>, default: u64) -> i64 {
+    minutes.unwrap_or(default) as i64 * 60_000
 }
 
 impl Config {
@@ -105,16 +113,20 @@ impl Config {
         toml::from_str(text).map_err(|error| Error::InvalidParams(error.to_string()))
     }
 
-    /// 派工后等 Agent 空闲多久，默认 180 秒。
-    pub fn wait_timeout(&self) -> Duration {
-        Duration::from_secs(self.bus.wait_timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS))
+    /// 静默时限的默认值，毫秒。
+    pub fn silent_default_ms(&self) -> i64 {
+        minutes_ms(self.tbus.silent_timeout, DEFAULT_SILENT_TIMEOUT_MIN)
+    }
+
+    /// 结果通知的再通知间隔，毫秒。
+    pub fn renotify_ms(&self) -> i64 {
+        minutes_ms(self.tbus.renotify_timeout, DEFAULT_RENOTIFY_TIMEOUT_MIN)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::time::Duration;
 
     use serde_json::json;
 
@@ -124,14 +136,18 @@ mod tests {
     fn a_missing_config_file_means_no_plugins_and_the_default_timeout() {
         let c = Config::load(Path::new("/nonexistent/config.toml")).unwrap();
         assert!(c.plugin.is_empty());
-        assert_eq!(c.wait_timeout(), Duration::from_secs(180));
+        assert_eq!(
+            (c.silent_default_ms(), c.renotify_ms()),
+            (30 * 60_000, 5 * 60_000)
+        );
     }
 
     #[test]
     fn each_plugin_section_keeps_its_own_settings() {
         let text = r#"
-[bus]
-wait_timeout = 30
+[tbus]
+silent_timeout = 90
+renotify_timeout = 2
 
 [plugin.fake]
 command = ["/bin/fake", "--mode", "ok"]
@@ -144,7 +160,10 @@ start = ["--no-notify"]
 command = ["mf"]
 "#;
         let c = Config::load_text(text).unwrap();
-        assert_eq!(c.wait_timeout(), Duration::from_secs(30));
+        assert_eq!(
+            (c.silent_default_ms(), c.renotify_ms()),
+            (90 * 60_000, 2 * 60_000)
+        );
         let p = &c.plugin["fake"];
         assert_eq!(p.command, ["/bin/fake", "--mode", "ok"]);
         assert_eq!(

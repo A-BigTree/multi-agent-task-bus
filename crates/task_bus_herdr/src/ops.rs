@@ -112,10 +112,13 @@ pub async fn start(state: &State, params: StartParams) -> Result<StartOk, Failur
     // 名字是自由文本：消毒出合法终端名才带 --name，消不出来就不带。
     let name = name::terminal_name(&params.name);
     let label = record::label(&params.instance);
+    // 实际拉起的命令：种类自己的命令，接上创建时给的参数。
+    let mut command = kind.command.clone();
+    command.extend(params.args.iter().cloned());
     // 第一把带名字；撞了名就去掉名字再来一次。
-    let mut attempt = run_start(state, &label, &params.cwd, name.as_deref(), &kind.command).await;
+    let mut attempt = run_start(state, &label, &params.cwd, name.as_deref(), &command).await;
     if name.is_some() && matches!(&attempt, Err(failure) if failure.kind == "name_taken") {
-        attempt = run_start(state, &label, &params.cwd, None, &kind.command).await;
+        attempt = run_start(state, &label, &params.cwd, None, &command).await;
     }
     let value = attempt?;
     // stop 可能在拉起期间喊了停：立刻把刚建出的终端拆掉，回 gone。
@@ -149,8 +152,8 @@ pub async fn start(state: &State, params: StartParams) -> Result<StartOk, Failur
     Ok(StartOk {
         runtime_id: record.address,
         extra: json!({
-            "tool": tool_of(kind.command.first()),
-            "command": kind.command.join(" "),
+            "tool": tool_of(command.first()),
+            "command": command.join(" "),
             "params": state.hc.params_of(Feature::Start),
         }),
     })

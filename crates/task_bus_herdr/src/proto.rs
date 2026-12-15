@@ -1,4 +1,4 @@
-//! 插件协议的第二实现：`bus-plugin-herdr` 和总线在线上交换的消息类型，
+//! 插件协议的第二实现：`tbus-plugin-herdr` 和总线在线上交换的消息类型，
 //! 一行一条 JSON 的编解码。
 //!
 //! 形状和核心 crate 的 [`plugin_proto`] 声明一致，但两边互不依赖：这里是
@@ -134,6 +134,9 @@ pub struct StartParams {
     pub kind: String,
     pub name: String,
     pub cwd: String,
+    /// 创建时给的参数，接在种类命令后面。
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }

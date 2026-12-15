@@ -1,4 +1,4 @@
-//! `bus` 命令行：参数解析、输出格式、退出码。
+//! `tbus` 命令行：参数解析、输出格式、退出码。
 //!
 //! 成功的输出带 `--json` 才是 JSON，否则给人看的一行文字；出错时 stderr 永远
 //! 是 `{"error":{…}}`，退出码由错误的 kind 决定。
@@ -9,8 +9,8 @@ use std::io::Read as _;
 
 use crate::api;
 use crate::api::types::{
-    AgentCreateParams, TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams,
-    TaskListParams, TaskNextParams, TaskReportParams, TaskWaitParams,
+    AgentCreateParams, ReqInitParams, TaskAddParams, TaskCancelParams, TaskDispatchParams,
+    TaskGetParams, TaskListParams, TaskNextParams, TaskReportParams,
 };
 use crate::client;
 use crate::paths::Paths;
@@ -30,6 +30,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("agent kinds", "agent.kinds"),
     ("agent stop", "agent.stop"),
     ("agent claim", "agent.claim"),
+    ("req init", "req.init"),
+    ("req ls", "req.list"),
     ("task add", "task.add"),
     ("task dispatch", "task.dispatch"),
     ("task cancel", "task.cancel"),
@@ -39,7 +41,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task report", "task.report"),
     ("task note", "task.note"),
     ("task notes", "task.notes"),
-    ("wait", "task.wait"),
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("schema", "rpc.discover"),
@@ -52,7 +53,7 @@ pub fn command_names() -> Vec<String> {
 
 /// 多 Agent 任务总线的命令行入口。
 #[derive(Debug, Parser)]
-#[command(name = "bus", version, about = "多 Agent 任务总线")]
+#[command(name = "tbus", version, about = "多 Agent 任务总线")]
 pub struct Cli {
     /// 成功时输出 JSON，而不是给人看的一行文字。
     #[arg(long, global = true)]
@@ -83,14 +84,14 @@ enum Cmd {
         #[command(subcommand)]
         action: ServerAction,
     },
+    /// 管需求：初始化（顺带指定调度 Agent）、列。
+    Req {
+        #[command(subcommand)]
+        action: ReqAction,
+    },
     /// 打印总线的 OpenRPC 文档。
     Schema,
-    /// 等范围内的任务有需要处理的事，或者到点签到。
-    Wait {
-        #[command(flatten)]
-        params: TaskWaitParams,
-    },
-    /// 起常驻进程。给 `bus` 自己用，一般不直接调。
+    /// 起常驻进程。给 `tbus` 自己用，一般不直接调。
     #[command(hide = true)]
     Serve,
 }
@@ -116,6 +117,18 @@ enum AgentAction {
         /// 要认领的 Agent，`r1` 这样的地址。
         id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum ReqAction {
+    /// 建一条需求并指定它的调度 Agent。
+    Init {
+        #[command(flatten)]
+        params: ReqInitParams,
+    },
+    /// 列出范围内的需求。
+    Ls,
 }
 
 #[derive(Debug, Subcommand)]
@@ -177,7 +190,7 @@ enum TaskAction {
     },
 }
 
-/// `bus` 的入口，返回进程退出码。
+/// `tbus` 的入口，返回进程退出码。
 pub fn main() -> i32 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -195,13 +208,13 @@ pub fn main() -> i32 {
         Cmd::Serve => match crate::server::serve() {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("bus serve：{error}");
+                eprintln!("tbus serve：{error}");
                 1
             }
         },
         Cmd::Agent { action } => run_agent(action, cli.json),
+        Cmd::Req { action } => run_req(action, cli.json),
         Cmd::Task { action } => run_task(action, cli.json),
-        Cmd::Wait { params } => run_wait(params, cli.json),
         Cmd::Schema => {
             let doc = api::openrpc();
             let human = serde_json::to_string_pretty(&doc).expect("文档编不出来");
@@ -230,7 +243,7 @@ fn usage_exit(error: clap::Error) -> i32 {
             &RpcError::new(
                 "usage",
                 error.render().to_string().trim(),
-                "跑 `bus --help` 看用法",
+                "跑 `tbus --help` 看用法",
             ),
             false,
         ),
@@ -296,6 +309,7 @@ fn run_agent(action: AgentAction, json_output: bool) -> i32 {
                 "cwd": p.cwd,
                 "name": p.name,
                 "plugin": p.plugin,
+                "args": p.args,
             }),
         ),
         AgentAction::Ls => ("agent.list", json!({})),
@@ -316,6 +330,86 @@ fn run_agent(action: AgentAction, json_output: bool) -> i32 {
             0
         }
         Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `req` 组命令：都先握手（客户端会把身份变量带上），再调对应的方法。
+/// `--description-file` 在这边读成文字，放进 `description` 送上。
+fn run_req(action: ReqAction, json_output: bool) -> i32 {
+    let Some(paths) = paths_or_report() else {
+        return 1;
+    };
+    let (method, params): (&str, Value) = match action {
+        ReqAction::Init { params: p } => {
+            let description = match &p.description_file {
+                Some(file) => match read_text(file) {
+                    Ok(text) => Some(text),
+                    Err(error) => return output::fail(&error, json_output),
+                },
+                None => None,
+            };
+            (
+                "req.init",
+                json!({
+                    "title": p.title,
+                    "summary": p.summary,
+                    "description": description,
+                    "scheduler": p.scheduler,
+                    "cwd": p.cwd,
+                    "name": p.name,
+                    "plugin": p.plugin,
+                    "args": p.args,
+                }),
+            )
+        }
+        ReqAction::Ls => ("req.list", json!({})),
+    };
+    match client::call(&paths, method, params) {
+        Ok(result) => {
+            let human = req_line(method, &result);
+            output::print(
+                &Out {
+                    json: result,
+                    human,
+                },
+                json_output,
+            );
+            0
+        }
+        Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `req` 命令成功结果的一行文字。
+fn req_line(method: &str, result: &Value) -> String {
+    match method {
+        "req.init" => format!(
+            "已建需求 {}「{}」，调度 Agent 是 {}（{}）",
+            result["task"]["id"].as_str().unwrap_or("?"),
+            result["task"]["title"].as_str().unwrap_or(""),
+            result["scheduler"]["id"].as_str().unwrap_or("?"),
+            result["scheduler"]["name"].as_str().unwrap_or(""),
+        ),
+        "req.list" => {
+            let list = result.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                return "没有需求".to_owned();
+            }
+            list.iter()
+                .map(|r| {
+                    format!(
+                        "{} {}（{}，后代 {} 条、未结束 {} 条）",
+                        r["id"].as_str().unwrap_or("?"),
+                        r["title"].as_str().unwrap_or(""),
+                        task_state_label(r["state"].as_str().unwrap_or("")),
+                        r["counts"]["total"],
+                        r["counts"]["open"],
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("、")
+        }
+        _ => String::new(),
     }
 }
 
@@ -343,12 +437,25 @@ fn run_task(action: TaskAction, json_output: bool) -> i32 {
                     "under": p.under,
                     "after": p.after,
                     "to": p.to,
+                    "silent_timeout": p.silent_timeout,
                 }),
             )
         }
-        TaskAction::Dispatch { params: p } => ("task.dispatch", json!({ "id": p.id, "to": p.to })),
+        TaskAction::Dispatch { params: p } => (
+            "task.dispatch",
+            json!({ "id": p.id, "to": p.to, "silent_timeout": p.silent_timeout }),
+        ),
         TaskAction::Cancel { params: p } => ("task.cancel", json!({ "id": p.id })),
-        TaskAction::Ls { params: p } => ("task.list", json!({ "under": p.under, "all": p.all })),
+        TaskAction::Ls { params: p } => (
+            "task.list",
+            json!({
+                "under": p.under,
+                "all": p.all,
+                "req": p.req,
+                "states": p.states,
+                "assignee": p.assignee,
+            }),
+        ),
         TaskAction::Get { params: p } => (
             "task.get",
             json!({ "id": p.id, "description": p.description, "events": p.events }),
@@ -406,59 +513,6 @@ fn read_text(file: &str) -> Result<String, RpcError> {
     }
     std::fs::read_to_string(file)
         .map_err(|error| RpcError::new("invalid_params", format!("读不了 {file}：{error}"), ""))
-}
-
-/// `wait`：等到范围内有要处理的事，或者到点签到。
-fn run_wait(params: TaskWaitParams, json_output: bool) -> i32 {
-    let Some(paths) = paths_or_report() else {
-        return 1;
-    };
-    let params = json!({
-        "tasks": params.tasks,
-        "under": params.under,
-        "timeout": params.timeout,
-    });
-    match client::call(&paths, "task.wait", params) {
-        Ok(result) => {
-            let human = wait_line(&result);
-            output::print(
-                &Out {
-                    json: result,
-                    human,
-                },
-                json_output,
-            );
-            0
-        }
-        Err(error) => output::fail(&error, json_output),
-    }
-}
-
-/// `wait` 的人看输出：每个任务一行「编号 标题 状态 [原因]」，原因只给
-/// 需要处理的；范围里没有任务就说一句。
-fn wait_line(result: &Value) -> String {
-    let tasks = result["tasks"].as_array().cloned().unwrap_or_default();
-    if tasks.is_empty() {
-        return "没有要等的任务".to_owned();
-    }
-    let actions = &result["actions"];
-    tasks
-        .iter()
-        .map(|t| {
-            let mut line = format!(
-                "{} {} {}",
-                t["id"].as_str().unwrap_or("?"),
-                t["title"].as_str().unwrap_or(""),
-                task_state_label(t["state"].as_str().unwrap_or("")),
-            );
-            if let Some(what) = actions[t["id"].as_str().unwrap_or("")].as_str() {
-                line.push(' ');
-                line.push_str(what);
-            }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// `task` 命令成功结果的一行文字。
@@ -522,15 +576,28 @@ fn next_line(result: &Value) -> String {
     let id = result["id"].as_str().unwrap_or("?");
     format!(
         "{}  {}\n简要描述：{}\n状态：{}\n--- 全文 ---\n{}\n--- 怎么申报 ---\n\
-         bus task report {id} done --result-file <文件>     做完了\n\
-         bus task report {id} blocked --note \"卡在哪\"     卡住了，等主控在任务上写附注\n\
-         bus task report {id} failed --note \"原因\"     做不成",
+         tbus task report {id} done --result-file <文件>     做完了\n\
+         tbus task report {id} blocked --note \"卡在哪\"     卡住了，等主控在任务上写附注\n\
+         tbus task report {id} failed --note \"原因\"     做不成{}",
         id,
         result["title"].as_str().unwrap_or(""),
         result["summary"].as_str().unwrap_or(""),
         task_state_label(result["state"].as_str().unwrap_or("")),
         result["description"].as_str().unwrap_or(""),
+        note_hint(result),
     )
+}
+
+/// 调度模式下多的一行：任务所属的需求有调度 Agent 时，提示用附注上报。
+fn note_hint(result: &Value) -> String {
+    if result["scheduler"].is_string() {
+        format!(
+            "\n         tbus task note {id} \"进度或结果\"     上报信息，由调度 Agent 或有上下文的上级判定",
+            id = result["id"].as_str().unwrap_or("?")
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// JSON 里 snake_case 的任务状态换成给人看的词。
@@ -629,15 +696,30 @@ mod tests {
 
     #[test]
     fn the_json_flag_is_accepted_in_any_position() {
-        let cli = Cli::try_parse_from(["bus", "server", "status", "--json"]).unwrap();
+        let cli = Cli::try_parse_from(["tbus", "server", "status", "--json"]).unwrap();
         assert!(cli.json);
-        let cli = Cli::try_parse_from(["bus", "--json", "server", "stop"]).unwrap();
+        let cli = Cli::try_parse_from(["tbus", "--json", "server", "stop"]).unwrap();
         assert!(cli.json);
     }
 
     #[test]
+    fn agent_create_takes_repeated_args_in_order() {
+        let cli = Cli::try_parse_from([
+            "tbus", "agent", "create", "worker", "--cwd", "/repo", "--arg=-m", "--arg", "glm-4.6",
+        ])
+        .unwrap();
+        let Cmd::Agent {
+            action: AgentAction::Create { params },
+        } = cli.cmd.unwrap()
+        else {
+            panic!("应当解析成 agent create");
+        };
+        assert_eq!(params.args, ["-m", "glm-4.6"]);
+    }
+
+    #[test]
     fn serve_is_hidden_but_parseable() {
-        let cli = Cli::try_parse_from(["bus", "serve"]).unwrap();
+        let cli = Cli::try_parse_from(["tbus", "serve"]).unwrap();
         assert!(matches!(cli.cmd, Some(Cmd::Serve)));
     }
 
@@ -656,8 +738,8 @@ mod tests {
         let skill = include_str!("SKILL.md");
         for name in command_names() {
             assert!(
-                skill.contains(&format!("bus {name}")),
-                "手册里没有 bus {name}"
+                skill.contains(&format!("tbus {name}")),
+                "手册里没有 tbus {name}"
             );
         }
     }

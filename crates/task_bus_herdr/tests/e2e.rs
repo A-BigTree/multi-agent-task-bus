@@ -6,7 +6,7 @@ use common::*;
 use serde_json::{Value, json};
 
 #[test]
-fn the_six_step_story_runs_through_bus_herdr_plugin_fake_hc_and_fake_agent() {
+fn the_six_step_story_runs_through_tbus_herdr_plugin_fake_hc_and_fake_agent() {
     let f = Fixture::new();
     f.write_herdr_config("");
     f.seed_terminal(
@@ -22,9 +22,9 @@ fn the_six_step_story_runs_through_bus_herdr_plugin_fake_hc_and_fake_agent() {
         true,
     );
     // 1-2. 主控调 bus，经 herdr-core 插件自动登记成 r1
-    assert_eq!(f.bus_json(Some("t1"), &["agent", "ls"])[0]["id"], "r1");
+    assert_eq!(f.tbus_json(Some("t1"), &["agent", "ls"])[0]["id"], "r1");
     // 3. 主控建 Agent 得 r2，验证 extra 和假 hc 收到的参数
-    let r2 = f.bus_json(
+    let r2 = f.tbus_json(
         Some("t1"),
         &[
             "agent",
@@ -48,7 +48,7 @@ fn the_six_step_story_runs_through_bus_herdr_plugin_fake_hc_and_fake_agent() {
         "原样继承挂在主控下"
     );
     // 4-5. 建任务并派发 → 假 Agent 收通知自动领取并申报完成
-    let j = f.bus_json(
+    let j = f.tbus_json(
         Some("t1"),
         &[
             "task",
@@ -61,17 +61,17 @@ fn the_six_step_story_runs_through_bus_herdr_plugin_fake_hc_and_fake_agent() {
         ],
     );
     assert_eq!(j["id"], "j1");
-    // 6. 主控 wait 等到结果，get 取回正文
-    let w = f.bus_json(Some("t1"), &["wait", "--timeout", "10"]);
+    // 6. 执行方申报后，总线把「完成」推进主控的终端；主控按通知来取结果
+    wait_until("主控终端收到完成通知", || {
+        f.sent().iter().any(|m| {
+            m["terminal"] == "t1"
+                && m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("j1「写接口」完成，运行 tbus task get j1 取结果"))
+        })
+    });
     assert_eq!(
-        (
-            w["reason"].as_str().unwrap(),
-            w["actions"]["j1"].as_str().unwrap()
-        ),
-        ("news", "ended")
-    );
-    assert_eq!(
-        f.bus_json(Some("t1"), &["task", "get", "j1"])["result"],
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["result"],
         "完成:j1"
     );
     assert!(
@@ -97,14 +97,14 @@ fn blocked_worker_receives_note_and_resumes_to_done() {
         Some("idle"),
         true,
     );
-    let r2 = f.bus_json(
+    let r2 = f.tbus_json(
         Some("t1"),
         &["agent", "create", "worker", "--cwd", &f.root_str()],
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &[
             "task",
@@ -116,21 +116,27 @@ fn blocked_worker_receives_note_and_resumes_to_done() {
             &r2,
         ],
     );
-    let w1 = f.bus_json(Some("t1"), &["wait", "--timeout", "10"]);
-    assert_eq!(w1["actions"]["j1"], "blocked");
-    f.bus_json(Some("t1"), &["task", "note", "j1", "文档在 docs/api.md"]);
-    let w2 = f.bus_json(Some("t1"), &["wait", "--timeout", "10"]);
-    assert_eq!(w2["actions"]["j1"], "ended");
+    wait_until("j1 阻塞", || {
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["state"] == "blocked"
+    });
+    f.tbus_json(Some("t1"), &["task", "note", "j1", "文档在 docs/api.md"]);
+    wait_until("主控终端收到完成通知", || {
+        f.sent().iter().any(|m| {
+            m["terminal"] == "t1"
+                && m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("j1「BLOCK:缺接口文档」完成"))
+        })
+    });
     assert_eq!(
-        f.bus_json(Some("t1"), &["task", "get", "j1"])["result"],
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["result"],
         "附注已处理"
     );
 }
 
 #[test]
-fn blocked_not_started_and_unclaimed_deliveries_surface_in_wait() {
-    let mut f = Fixture::new();
-    f.set_env("BUS_UNCLAIMED_MS", "300");
+fn blocked_not_started_and_unclaimed_deliveries_are_recorded_on_the_tasks() {
+    let f = Fixture::new();
     f.write_herdr_config("");
     f.seed_terminal(
         "t1",
@@ -144,21 +150,21 @@ fn blocked_not_started_and_unclaimed_deliveries_surface_in_wait() {
         Some("idle"),
         true,
     );
-    let r_blk = f.bus_json(
+    let r_blk = f.tbus_json(
         Some("t1"),
         &["agent", "create", "blocked", "--cwd", &f.root_str()],
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let r_deaf = f.bus_json(
+    let r_deaf = f.tbus_json(
         Some("t1"),
         &["agent", "create", "deaf", "--cwd", &f.root_str()],
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let r_idle = f.bus_json(
+    let r_idle = f.tbus_json(
         Some("t1"),
         &["agent", "create", "lurk", "--cwd", &f.root_str()],
     )["id"]
@@ -166,30 +172,34 @@ fn blocked_not_started_and_unclaimed_deliveries_surface_in_wait() {
         .unwrap()
         .to_owned();
     // 1. blocked 拒送
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &["task", "add", "一", "--summary", "s1", "--to", &r_blk],
     );
     wait_until("j1 送不过去", || {
-        f.bus_json(Some("t1"), &["task", "get", "j1"])["delivery_error"].is_string()
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["delivery_error"].is_string()
     });
     // 2. deaf 回 started: false，算送不过去
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &["task", "add", "二", "--summary", "s2", "--to", &r_deaf],
     );
     wait_until("j2 未启动", || {
-        f.bus_json(Some("t1"), &["task", "get", "j2"])["delivery_error"].is_string()
+        f.tbus_json(Some("t1"), &["task", "get", "j2"])["delivery_error"].is_string()
     });
     // 3. lurk 不报状态（started: null 算送到）且不领（模拟送达后没人领）
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &["task", "add", "三", "--summary", "s3", "--to", &r_idle],
     );
-    wait_until("wait 报出三种异常", || {
-        let a = &f.bus_json(Some("t1"), &["wait", "--timeout", "1"])["actions"];
-        a["j1"] == "undelivered" && a["j2"] == "undelivered" && a["j3"] == "unclaimed"
+    // 送到了但没人领：账上记着已送达、仍然排队中，不再通知上级。
+    wait_until("j3 送达", || {
+        f.tbus_json(Some("t1"), &["task", "get", "j3"])["delivered"] == true
     });
+    assert_eq!(
+        f.tbus_json(Some("t1"), &["task", "get", "j3"])["state"],
+        "queued"
+    );
 }
 
 #[test]
@@ -220,30 +230,33 @@ fn exiting_worker_emits_gone_and_claim_switches_master_terminal() {
         Some("idle"),
         true,
     );
-    let r2 = f.bus_json(
+    let r2 = f.tbus_json(
         Some("t1"),
         &["agent", "create", "exit_soon", "--cwd", &f.root_str()],
     );
     let t2 = r2["runtime_id"].as_str().unwrap().to_owned();
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &["task", "add", "一", "--summary", "s1", "--to", "r2"],
     );
     wait_until("送达", || {
-        f.bus_json(Some("t1"), &["task", "get", "j1"])["delivered"] == true
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["delivered"] == true
     });
     std::fs::write(f.agent_dir().join(format!("exit-{t2}")), "").unwrap();
     wait_until("任务丢失", || {
-        f.bus_json(Some("t1"), &["task", "get", "j1"])["state"] == "lost"
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["state"] == "lost"
     });
-    assert_eq!(f.bus_json(Some("t1"), &["agent", "ls"])[1]["state"], "gone");
+    assert_eq!(
+        f.tbus_json(Some("t1"), &["agent", "ls"])[1]["state"],
+        "gone"
+    );
     // 认领换终端
     assert_eq!(
-        f.bus_json(Some("t9"), &["agent", "claim", "r1"])["runtime_id"],
+        f.tbus_json(Some("t9"), &["agent", "claim", "r1"])["runtime_id"],
         "t9"
     );
     assert_eq!(
-        f.bus_json(Some("t9"), &["task", "get", "j1"])["state"],
+        f.tbus_json(Some("t9"), &["task", "get", "j1"])["state"],
         "lost"
     );
 }
@@ -251,7 +264,7 @@ fn exiting_worker_emits_gone_and_claim_switches_master_terminal() {
 #[test]
 fn restart_reconciles_interrupted_launch_and_redelivers_pending_notice() {
     let mut f = Fixture::new();
-    f.set_env("BUS_PLUGIN_TIMEOUT_MS", "250");
+    f.set_env("TBUS_PLUGIN_TIMEOUT_MS", "500");
     f.write_herdr_config("");
     f.seed_terminal(
         "t1",
@@ -265,11 +278,11 @@ fn restart_reconciles_interrupted_launch_and_redelivers_pending_notice() {
         Some("idle"),
         true,
     );
-    assert_eq!(f.bus_json(Some("t1"), &["agent", "ls"])[0]["id"], "r1");
+    assert_eq!(f.tbus_json(Some("t1"), &["agent", "ls"])[0]["id"], "r1");
     // 1. 拉起超时：账上停在 starting，没有 runtime_id，但假 hc 最终还是把终端拉起来了
-    std::fs::write(f.hc_dir().join("delay-run-ms"), "600").unwrap();
+    std::fs::write(f.hc_dir().join("delay-run-ms"), "1200").unwrap();
     assert_eq!(
-        f.bus_err(
+        f.tbus_err(
             Some("t1"),
             &["agent", "create", "worker", "--cwd", &f.root_str()]
         )
@@ -277,7 +290,7 @@ fn restart_reconciles_interrupted_launch_and_redelivers_pending_notice() {
         "unavailable"
     );
     assert_eq!(
-        f.bus_json(Some("t1"), &["agent", "ls"])[1]["state"],
+        f.tbus_json(Some("t1"), &["agent", "ls"])[1]["state"],
         "starting"
     );
     wait_until("假 hc 后台拉起完成", || {
@@ -287,10 +300,10 @@ fn restart_reconciles_interrupted_launch_and_redelivers_pending_notice() {
             .is_empty()
     });
     // 重启总线：对账按 label 找回 r2，joined 的 r1 也活着
-    f.bus_json(Some("t1"), &["server", "stop"]);
+    f.tbus_json(Some("t1"), &["server", "stop"]);
     let _ = std::fs::remove_file(f.hc_dir().join("delay-run-ms"));
-    f.set_env("BUS_PLUGIN_TIMEOUT_MS", "10000");
-    let agents = f.bus_json(Some("t1"), &["agent", "ls"]);
+    f.set_env("TBUS_PLUGIN_TIMEOUT_MS", "10000");
+    let agents = f.tbus_json(Some("t1"), &["agent", "ls"]);
     assert_eq!(
         (
             agents[0]["state"].as_str().unwrap(),
@@ -304,15 +317,16 @@ fn restart_reconciles_interrupted_launch_and_redelivers_pending_notice() {
     );
     // 2. 派发在途总线停了：挂起 send 后立刻停服，重启后补送，假 Agent 领完申报
     std::fs::write(f.hc_dir().join("delay-send-ms"), "2000").unwrap();
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &["task", "add", "重启补送", "--summary", "s", "--to", "r2"],
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
-    f.bus_json(Some("t1"), &["server", "stop"]);
+    f.tbus_json(Some("t1"), &["server", "stop"]);
     let _ = std::fs::remove_file(f.hc_dir().join("delay-send-ms"));
-    let w = f.bus_json(Some("t1"), &["wait", "--timeout", "10"]);
-    assert_eq!(w["actions"]["j1"], "ended");
+    wait_until("重启后补送，假 Agent 领完申报", || {
+        f.tbus_json(Some("t1"), &["task", "get", "j1"])["state"] == "done"
+    });
 }
 
 #[test]
@@ -332,7 +346,7 @@ fn plugin_crash_restarts_reconciles_and_reattaches_watch() {
         Some("idle"),
         true,
     );
-    let r2 = f.bus_json(
+    let r2 = f.tbus_json(
         Some("t1"),
         &["agent", "create", "master", "--cwd", &f.root_str()],
     );
@@ -341,13 +355,16 @@ fn plugin_crash_restarts_reconciles_and_reattaches_watch() {
     f.kill_pid(pid1);
     wait_until("插件重启并就绪", || {
         f.read_plugin_pid() != pid1
-            && f.bus_json(Some("t1"), &["server", "status"])["plugins"][0]["state"] == "ready"
+            && f.tbus_json(Some("t1"), &["server", "status"])["plugins"][0]["state"] == "ready"
     });
-    assert_eq!(f.bus_json(Some("t1"), &["agent", "ls"])[1]["state"], "idle");
+    assert_eq!(
+        f.tbus_json(Some("t1"), &["agent", "ls"])[1]["state"],
+        "idle"
+    );
     // 重启后盯梢已补挂：kill 掉终端，总线应收到 gone
     f.hc_json(&["kill", "--json", &t2]);
     wait_until("重启后仍能收到 gone", || {
-        f.bus_json(Some("t1"), &["agent", "ls"])[1]["state"] == "gone"
+        f.tbus_json(Some("t1"), &["agent", "ls"])[1]["state"] == "gone"
     });
 }
 
@@ -367,11 +384,11 @@ fn stopping_a_starting_agent_cleans_up_the_late_terminal() {
         Some("idle"),
         true,
     );
-    assert_eq!(f.bus_json(Some("t1"), &["agent", "ls"])[0]["id"], "r1");
-    std::fs::write(f.hc_dir().join("delay-run-ms"), "600").unwrap();
+    assert_eq!(f.tbus_json(Some("t1"), &["agent", "ls"])[0]["id"], "r1");
+    std::fs::write(f.hc_dir().join("delay-run-ms"), "1200").unwrap();
     let stopped = std::thread::scope(|scope| {
         let creating = scope.spawn(|| {
-            f.bus(
+            f.tbus(
                 Some("t1"),
                 &[
                     "agent",
@@ -384,13 +401,13 @@ fn stopping_a_starting_agent_cleans_up_the_late_terminal() {
             )
         });
         wait_until("r2 进 starting", || {
-            f.bus_json(Some("t1"), &["agent", "ls"])
+            f.tbus_json(Some("t1"), &["agent", "ls"])
                 .as_array()
                 .unwrap()
                 .len()
                 == 2
         });
-        let s = f.bus_json(Some("t1"), &["agent", "stop", "r2"]);
+        let s = f.tbus_json(Some("t1"), &["agent", "stop", "r2"]);
         let _ = creating.join().unwrap();
         s
     });
@@ -427,57 +444,57 @@ fn core_rulings_hold_through_the_herdr_plugin() {
         true,
     );
     // 1. identify 先查账本再问插件：第二次调用不再触发 hc get t1
-    f.bus_json(Some("t1"), &["agent", "ls"]);
+    f.tbus_json(Some("t1"), &["agent", "ls"]);
     let before = f.invocations().len();
-    f.bus_json(Some("t1"), &["agent", "ls"]);
+    f.tbus_json(Some("t1"), &["agent", "ls"]);
     assert_eq!(f.invocations().len(), before, "账本已认出 r1，不再问插件");
     // 2. task_next 只许 created 领取；操作者和 joined 报 usage
-    assert_eq!(f.bus_err(None, &["task", "next"]).1["kind"], "usage");
-    assert_eq!(f.bus_err(Some("t1"), &["task", "next"]).1["kind"], "usage");
+    assert_eq!(f.tbus_err(None, &["task", "next"]).1["kind"], "usage");
+    assert_eq!(f.tbus_err(Some("t1"), &["task", "next"]).1["kind"], "usage");
     // 3. 范围第 5 条不看创建者；重派 attempt > 1 派发即交子树
-    let r2 = f.bus_json(
+    let r2 = f.tbus_json(
         Some("t1"),
         &["agent", "create", "master", "--cwd", &f.root_str()],
     );
     let t2 = r2["runtime_id"].as_str().unwrap().to_owned();
-    f.bus_json(
+    f.tbus_json(
         Some("t1"),
         &["task", "add", "父任务", "--summary", "s", "--to", "r2"],
     );
-    f.bus_json(Some(&t2), &["task", "next"]);
+    f.tbus_json(Some(&t2), &["task", "next"]);
     assert!(
-        f.bus_json(Some(&t2), &["agent", "ls"])
+        f.tbus_json(Some(&t2), &["agent", "ls"])
             .as_array()
             .unwrap()
             .iter()
             .all(|a| a["id"] != "r1"),
         "范围第 5 条不看创建者"
     );
-    f.bus_json(
+    f.tbus_json(
         Some(&t2),
         &["task", "add", "子任务", "--summary", "s", "--under", "j1"],
     );
-    let r3 = f.bus_json(
+    let r3 = f.tbus_json(
         Some(&t2),
         &["agent", "create", "master", "--cwd", &f.root_str()],
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    f.bus_json(Some(&t2), &["task", "dispatch", "j2", "--to", &r3]);
-    f.bus_json(Some("t1"), &["agent", "stop", "r2"]);
-    let r4 = f.bus_json(
+    f.tbus_json(Some(&t2), &["task", "dispatch", "j2", "--to", &r3]);
+    f.tbus_json(Some("t1"), &["agent", "stop", "r2"]);
+    let r4 = f.tbus_json(
         Some("t1"),
         &["agent", "create", "master", "--cwd", &f.root_str()],
     );
     let t4 = r4["runtime_id"].as_str().unwrap().to_owned();
     assert_eq!(
-        f.bus_json(Some("t1"), &["task", "dispatch", "j1", "--to", "r4"])["attempt"],
+        f.tbus_json(Some("t1"), &["task", "dispatch", "j1", "--to", "r4"])["attempt"],
         2
     );
     // r4 还没领 j1，已经看得到 j2 和 r3 并能写附注
     let ids: Vec<_> = f
-        .bus_json(Some(&t4), &["task", "ls"])
+        .tbus_json(Some(&t4), &["task", "ls"])
         .as_array()
         .unwrap()
         .iter()
@@ -485,14 +502,14 @@ fn core_rulings_hold_through_the_herdr_plugin() {
         .collect();
     assert_eq!(ids, ["j1", "j2"]);
     assert!(
-        f.bus_json(Some(&t4), &["agent", "ls"])
+        f.tbus_json(Some(&t4), &["agent", "ls"])
             .as_array()
             .unwrap()
             .iter()
             .any(|a| a["id"] == r3)
     );
     assert!(
-        f.bus_json(Some(&t4), &["task", "note", "j2", "接着干"])
+        f.tbus_json(Some(&t4), &["task", "note", "j2", "接着干"])
             .is_object()
     );
 }

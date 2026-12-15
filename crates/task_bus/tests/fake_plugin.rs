@@ -289,7 +289,13 @@ fn start(params: &Value) -> Value {
     let number = instance.strip_prefix('r').unwrap_or(instance);
     let runtime_id = format!("t{number}");
     append_state("started", &runtime_id);
-    let line = json!({"instance": params["instance"], "env": params["env"]});
+    let mut line = json!({"instance": params["instance"], "env": params["env"]});
+    // 创建时给了参数才记下来，没给的老形状保持原样。
+    if let Some(args) = params["args"].as_array()
+        && !args.is_empty()
+    {
+        line["args"] = json!(args);
+    }
     append_state("starts.jsonl", &line.to_string());
     json!({"runtime_id": runtime_id, "extra": {"tool": "echo", "from": "fake"}})
 }

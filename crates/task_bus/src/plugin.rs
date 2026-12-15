@@ -26,7 +26,7 @@ use crate::plugin_proto::{
 /// 握手以 10 秒为限。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 默认的调用超时，环境变量 `BUS_PLUGIN_TIMEOUT_MS` 可以在启动时改小。
+/// 默认的调用超时，环境变量 `TBUS_PLUGIN_TIMEOUT_MS` 可以在启动时改小。
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 120_000;
 
 /// 重启退避的起点（毫秒），环境变量 `BUS_RESTART_MS` 可以在启动时改小。
@@ -86,7 +86,7 @@ fn unavailable(plugin: &str, why: &str) -> Error {
 fn call_timeout() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
     Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("BUS_PLUGIN_TIMEOUT_MS")
+        std::env::var("TBUS_PLUGIN_TIMEOUT_MS")
             .ok()
             .and_then(|text| text.parse().ok())
             .unwrap_or(DEFAULT_CALL_TIMEOUT_MS)
@@ -184,7 +184,7 @@ impl ConnHandle {
     }
 
     /// 同上，超时由调用方给：握手用它拿自己的 10 秒预算，不吃
-    /// `BUS_PLUGIN_TIMEOUT_MS`——那个旋钮管的是业务调用（start、deliver
+    /// `TBUS_PLUGIN_TIMEOUT_MS`——那个旋钮管的是业务调用（start、deliver
     /// 这些），握手是拉起的基础步骤，旋钮调得再小也不该让插件连握手都
     /// 完不成（设计：握手以 10 秒为限）。
     pub async fn call_with_timeout(
@@ -738,9 +738,9 @@ mod tests {
 
     /// 总线这边一条假连接：接好 [`ConnHandle`]，另一头留给假插件。
     pub(crate) fn pair() -> (ConnHandle, DuplexStream, mpsc::UnboundedReceiver<Incoming>) {
-        let (bus_side, plugin_side) = tokio::io::duplex(64 * 1024);
+        let (tbus_side, plugin_side) = tokio::io::duplex(64 * 1024);
         let (incoming, receiver) = mpsc::unbounded_channel();
-        let (read, write) = bus_side.into_split();
+        let (read, write) = tbus_side.into_split();
         let conn = ConnHandle::spawn("fake", read, write, incoming);
         (conn, plugin_side, receiver)
     }

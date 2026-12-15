@@ -3,9 +3,9 @@
 # 用法：
 #   git tag v0.1.0 && git push origin v0.1.0
 #
-# 产物：task-bus-<版本>-<目标三元组>.tar.gz（内含 bus、bus-plugin-herdr、README）
-#       及同名 .sha256 校验文件。插件必须和 bus 放在一起——配置里的
-#       command = ["bus-plugin-herdr"] 按相对查找，两者成对分发。
+# 产物：task-bus-<版本>-<目标三元组>.tar.gz（内含 bus、tbus-plugin-herdr、README）
+#       及同名 .sha256 校验文件。插件必须和 tbus 放在一起——配置里的
+#       command = ["tbus-plugin-herdr"] 按相对查找，两者成对分发。
 #
 # 说明：Linux 目标用 gnu（runner 的 glibc 构建）；要出更便携的静态包可加
 # x86_64-unknown-linux-musl 目标（需在构建步前安装 musl-tools）。
@@ -57,11 +57,11 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME}"
           out="task-bus-${version}-${{ matrix.target }}"
-          mkdir -p "$out/bin" "$out/plugins/bus-plugin-herdr"
-          cp "target/${{ matrix.target }}/release/bus" "$out/bin/"
-          cp "target/${{ matrix.target }}/release/bus-plugin-herdr" "$out/plugins/bus-plugin-herdr/"
+          mkdir -p "$out/bin" "$out/plugins/tbus-plugin-herdr"
+          cp "target/${{ matrix.target }}/release/tbus" "$out/bin/"
+          cp "target/${{ matrix.target }}/release/tbus-plugin-herdr" "$out/plugins/tbus-plugin-herdr/"
           cp README.md scripts/install.sh "$out/"
-          chmod +x "$out/bin/bus" "$out/plugins/bus-plugin-herdr/bus-plugin-herdr" "$out/install.sh"
+          chmod +x "/bin/tbus" "$out/plugins/tbus-plugin-herdr/tbus-plugin-herdr" "$out/install.sh"
           tar czf "$out.tar.gz" "$out"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$out.tar.gz" > "$out.tar.gz.sha256"
@@ -91,7 +91,7 @@ jobs:
           files: dist/*
           body: |
             解压后运行 `./install.sh`：`bus` 装到 `~/.task-bus/bin/` 并自动加入 PATH，
-            插件装到 `~/.task-bus/plugins/bus-plugin-herdr/`（默认目标可用参数改，
+            插件装到 `~/.task-bus/plugins/tbus-plugin-herdr/`（默认目标可用参数改，
             如 `sudo ./install.sh /usr/local`）。脚本最后会打印现成的配置段——
             插件不在 PATH 上，配置里的 `command` 用它给出的绝对路径；
             配置与使用说明见 README。

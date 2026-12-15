@@ -8,13 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::api::types::{AgentCreateParams, TaskAddParams, TaskReportParams};
+use crate::api::types::{
+    AgentCreateParams, CallerEnv, ReqInitParams, ReqInitResult, TaskAddParams, TaskReportParams,
+};
 use crate::config::Config;
 use crate::model::{
-    Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, Task, TaskState, agent_addr, now_ms,
-    parse_agent_addr, parse_task_addr, task_addr,
+    Agent, AgentOrigin, AgentState, Caller, Error, Id, Kind, TaskState, TaskType, agent_addr,
+    now_ms, parse_agent_addr, parse_task_addr, task_addr,
 };
 use crate::notice;
+use crate::notify::{self, Facts, Limits, Notice, NoticeKind};
 use crate::paths::Paths;
 use crate::plugin::{Host, Incoming, PluginState};
 use crate::plugin_proto::{
@@ -23,14 +26,32 @@ use crate::plugin_proto::{
 };
 use crate::runtime::rules::Target;
 use crate::store::{AgentDraft, Change, Snapshot, Store, TaskDraft};
-use crate::view::{AgentView, KindView, NoteView, TaskDetailView, TaskView};
-use crate::wait::{self, WaitResult, Watch};
+use crate::view::{AgentView, KindView, NoteView, ReqView, TaskDetailView, TaskView};
+
+/// 派任务时给的静默时限：分钟换成毫秒，给了就得是正数。
+fn silent_ms(minutes: Option<i64>) -> Result<Option<i64>, Error> {
+    minutes
+        .map(|m| {
+            if m <= 0 {
+                Err(Error::InvalidParams(format!(
+                    "静默时限得是正的分钟数，收到 {m}"
+                )))
+            } else {
+                Ok(m * 60_000)
+            }
+        })
+        .transpose()
+}
+
+fn req_id(view: &TaskView) -> Result<Id, Error> {
+    parse_task_addr(&view.id)
+}
 
 /// 常驻进程的核心：账本、配置、插件宿主都在手上。
 ///
 /// 对账本的「读快照、算变更、写回去」整段拿住 [`Core::write_lock`]；
 /// 通知的送达登记在 [`Core::delivering`]，一个实例同时最多一条在途；
-/// 账本有变化就 [`Core::wake`] 叫一声等它的人。
+/// 账本有变化就 [`Core::wake`] 叫一声通知循环。
 pub struct Core {
     pub store: Store,
     pub paths: Paths,
@@ -39,13 +60,20 @@ pub struct Core {
     pub started: Instant,
     /// 写锁：命令和 pump 的判定加记账都要拿住它。
     write_lock: tokio::sync::Mutex<()>,
-    /// 账本有变化时叫醒等它的人。
+    /// 账本有变化时叫醒通知循环。
     pub wake: tokio::sync::Notify,
+    /// 送不过去的通知下一次什么时候再试：实例 → (下次时刻, 已经失败几次)。
+    retry: std::sync::Mutex<BTreeMap<Id, (Instant, u32)>>,
     /// 正在送通知的实例：一个实例同时最多一条在途。
     delivering: std::sync::Mutex<BTreeSet<Id>>,
     /// 自己的弱引用，[`Core::pump`] 用它把送通知的循环挂到 `Arc` 上。
     self_ref: Weak<Core>,
 }
+
+/// 通知循环多久扫一遍账本：静默提醒是按时间到的，账本不变也要到点触发。
+const NOTIFY_TICK: Duration = Duration::from_secs(10);
+/// 重试的起步秒数，每次失败翻倍。
+const RETRY_MIN_SECS: u64 = 1;
 
 /// 认领的一个候选：哪个插件认的，插件报了什么，或者账本对上的编号。
 struct Claim {
@@ -76,6 +104,7 @@ impl Core {
             started: Instant::now(),
             write_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
+            retry: std::sync::Mutex::new(BTreeMap::new()),
             delivering: std::sync::Mutex::new(BTreeSet::new()),
             self_ref: self_ref.clone(),
         });
@@ -228,6 +257,7 @@ impl Core {
             kind: kind.name.clone(),
             name: agent.name.clone(),
             cwd: p.cwd.clone(),
+            args: p.args.clone(),
             // 调用方随请求带来的运行时变量，原样交给插件，要用哪个它自己挑。
             env: p.caller.caller.clone(),
         })
@@ -360,7 +390,7 @@ impl Core {
             && self.plugins.state(&agent.runtime) != PluginState::Ready
         {
             return Err(Error::Unavailable(format!(
-                "{} 还在拉起中，插件 {} 现在不可用，停不了；稍后再试，或者 `bus server stop` 之后重启，对账会把它对上或标成不在",
+                "{} 还在拉起中，插件 {} 现在不可用，停不了；稍后再试，或者 `tbus server stop` 之后重启，对账会把它对上或标成不在",
                 agent_addr(id),
                 agent.runtime
             )));
@@ -472,6 +502,7 @@ impl Core {
         if let Some(text) = &p.description {
             flow::check_len("全文", text, flow::TEXT_MAX)?;
         }
+        let silent = silent_ms(p.silent_timeout)?;
         let (id, parent) = {
             let _write = self.write_lock.lock().await;
             let s = self.store.snapshot().await?;
@@ -520,7 +551,7 @@ impl Core {
         let view = match &p.to {
             Some(addr) => {
                 let to = parse_agent_addr(addr)?;
-                self.task_dispatch(by, id, to).await?
+                self.task_dispatch(by, id, to, silent).await?
             }
             None => {
                 let s = self.store.snapshot().await?;
@@ -528,7 +559,7 @@ impl Core {
                     .tasks
                     .get(&id)
                     .ok_or_else(|| Error::NotFound(task_addr(id)))?;
-                crate::view::task(t)
+                crate::view::task(t, &s, 0)
             }
         };
         if let Some(parent) = parent {
@@ -544,22 +575,127 @@ impl Core {
 
     /// 派任务：[`flow::dispatch`] 算变更，提交账本，叫醒等待者，然后让
     /// [`Core::pump`] 在后台把通知送过去；命令不等它。
-    pub async fn task_dispatch(&self, by: Caller, id: Id, to: Id) -> Result<TaskView, Error> {
+    pub async fn task_dispatch(
+        &self,
+        by: Caller,
+        id: Id,
+        to: Id,
+        silent_timeout: Option<i64>,
+    ) -> Result<TaskView, Error> {
         let view = {
             let _write = self.write_lock.lock().await;
             let s = self.store.snapshot().await?;
-            let changes = flow::dispatch(&s, id, to, by, now_ms())?;
+            let changes = flow::dispatch(&s, id, to, by, silent_timeout, now_ms())?;
             self.store.apply(&changes).await?;
             let s = self.store.snapshot().await?;
             let t = s
                 .tasks
                 .get(&id)
                 .ok_or_else(|| Error::NotFound(task_addr(id)))?;
-            crate::view::task(t)
+            let notes = self.store.note_counts().await?;
+            crate::view::task(t, &s, notes.get(&id).copied().unwrap_or(0))
         };
         self.wake.notify_waiters();
         self.pump(to);
         Ok(view)
+    }
+
+    /// 建需求：`--scheduler self` 的，需求建出来就归调用方持有；给了 `r<n>` 的，
+    /// 建好就派给它；给了种类名的，先按 `agent create` 的规则拉起一个再派给它。
+    /// 派出去的需求要等调度 Agent 领取之后才算被持有。
+    pub async fn req_init(&self, by: Caller, p: &ReqInitParams) -> Result<ReqInitResult, Error> {
+        flow::check_len("标题", &p.title, flow::TITLE_MAX)?;
+        flow::check_len("简述", &p.summary, flow::SUMMARY_MAX)?;
+        if let Some(text) = &p.description {
+            flow::check_len("全文", text, flow::TEXT_MAX)?;
+        }
+        let mut created: Option<AgentView> = None;
+        let scheduler = if p.scheduler == "self" {
+            by.0.ok_or_else(|| {
+                Error::Usage(
+                    "操作者不能自己当调度 Agent：用 --scheduler <种类> 拉起一个，或者 --scheduler r<n> 指定已有的 Agent"
+                        .into(),
+                )
+            })?
+        } else if let Ok(id) = parse_agent_addr(&p.scheduler) {
+            let s = self.store.snapshot().await?;
+            if !rules::visible(&s, by.clone(), Target::Agent(id)) {
+                return Err(Error::NotFound(p.scheduler.clone()));
+            }
+            id
+        } else {
+            let cwd = p.cwd.clone().ok_or_else(|| {
+                Error::Usage(format!(
+                    "--scheduler {} 是种类名，要新拉一个 Agent，必须给 --cwd",
+                    p.scheduler
+                ))
+            })?;
+            let agent = self
+                .agent_create(
+                    by.clone(),
+                    &AgentCreateParams {
+                        kind: p.scheduler.clone(),
+                        cwd,
+                        name: p.name.clone(),
+                        plugin: p.plugin.clone(),
+                        args: p.args.clone(),
+                        caller: CallerEnv {
+                            caller: p.caller.caller.clone(),
+                        },
+                    },
+                )
+                .await?;
+            let id = parse_agent_addr(&agent.id)?;
+            created = Some(agent);
+            id
+        };
+        let req = {
+            let _write = self.write_lock.lock().await;
+            let req = self
+                .store
+                .insert_task(&TaskDraft {
+                    title: p.title.clone(),
+                    summary: p.summary.clone(),
+                    description: p.description.clone(),
+                    owner_id: by.0,
+                    task_type: TaskType::Req,
+                    ..TaskDraft::default()
+                })
+                .await?;
+            if p.scheduler == "self" {
+                self.store
+                    .apply(&[flow::req_self_claim(&req, now_ms())])
+                    .await?;
+            }
+            let s = self.store.snapshot().await?;
+            crate::view::task(&s.tasks[&req.id], &s, 0)
+        };
+        let task = if p.scheduler == "self" {
+            req
+        } else {
+            self.task_dispatch(by, req_id(&req)?, scheduler, None)
+                .await?
+        };
+        let s = self.store.snapshot().await?;
+        let agent = match created {
+            Some(agent) => agent,
+            None => crate::view::agent(&s.agents[&scheduler], &s),
+        };
+        Ok(ReqInitResult {
+            task,
+            scheduler: agent,
+        })
+    }
+
+    /// 范围内的需求，每条带全部后代按状态的计数。
+    pub async fn req_list(&self, by: Caller) -> Result<Vec<ReqView>, Error> {
+        let s = self.store.snapshot().await?;
+        Ok(s.tasks
+            .values()
+            .filter(|t| t.task_type == TaskType::Req)
+            .filter(|t| rules::visible(&s, by.clone(), Target::Task(t.id)))
+            .map(|t| crate::view::req(t, &s))
+            .collect())
     }
 
     /// 取消任务：[`flow::cancel`] 算变更（级联到没结束的后代），提交账本。
@@ -573,7 +709,12 @@ impl Core {
             .tasks
             .get(&id)
             .ok_or_else(|| Error::NotFound(task_addr(id)))?;
-        Ok(crate::view::task(t))
+        let notes = self.store.note_counts().await?;
+        Ok(crate::view::task(
+            t,
+            &s,
+            notes.get(&id).copied().unwrap_or(0),
+        ))
     }
 
     /// 列任务：调用方范围内的，编号升序；默认只列没结束的，
@@ -583,24 +724,30 @@ impl Core {
         by: Caller,
         under: Option<Id>,
         all: bool,
+        req: Option<Id>,
+        states: &[TaskState],
+        assignee: Option<Id>,
     ) -> Result<Vec<TaskView>, Error> {
         let s = self.store.snapshot().await?;
-        if let Some(root) = under {
+        for root in [under, req].into_iter().flatten() {
             s.tasks
                 .get(&root)
                 .filter(|_| rules::visible(&s, by.clone(), Target::Task(root)))
                 .ok_or_else(|| Error::NotFound(task_addr(root)))?;
         }
+        let notes = self.store.note_counts().await?;
         Ok(s.tasks
             .values()
             .filter(|t| all || !t.state.is_end())
             .filter(|t| under.is_none_or(|root| rules::in_subtree(&s, root, t.id)))
+            .filter(|t| req.is_none_or(|root| rules::in_subtree(&s, root, t.id)))
+            .filter(|t| states.is_empty() || states.contains(&t.state))
+            .filter(|t| assignee.is_none_or(|a| t.assignee_id == Some(a)))
             .filter(|t| rules::visible(&s, by.clone(), Target::Task(t.id)))
-            .map(crate::view::task)
+            .map(|t| crate::view::task(t, &s, notes.get(&t.id).copied().unwrap_or(0)))
             .collect())
     }
 
-    /// 看一条任务的详情；范围外的当不存在。全文和流转记录按调用方要的给。
     pub async fn task_get(
         &self,
         by: Caller,
@@ -608,11 +755,29 @@ impl Core {
         with_description: bool,
         with_events: bool,
     ) -> Result<TaskDetailView, Error> {
+        {
+            let s = self.store.snapshot().await?;
+            if !s
+                .tasks
+                .get(&id)
+                .is_some_and(|_| rules::visible(&s, by.clone(), Target::Task(id)))
+            {
+                return Err(Error::NotFound(task_addr(id)));
+            }
+        }
+        // 上级来看一条已结束的任务，就算把结果取走了：这是结果通知的回执
+        // （设计 2026-12-15 第 6.2 节）。操作者只是看，不算。
+        {
+            let _write = self.write_lock.lock().await;
+            let s = self.store.snapshot().await?;
+            if let Some(change) = flow::collect(&s, id, by.clone(), now_ms()) {
+                self.store.apply(&[change]).await?;
+            }
+        }
         let s = self.store.snapshot().await?;
         let t = s
             .tasks
             .get(&id)
-            .filter(|_| rules::visible(&s, by.clone(), Target::Task(id)))
             .ok_or_else(|| Error::NotFound(task_addr(id)))?;
         let notes = self.store.notes(id).await?;
         let events = if with_events {
@@ -723,7 +888,7 @@ impl Core {
         let detail = {
             let _write = self.write_lock.lock().await;
             let s = self.store.snapshot().await?;
-            let change = flow::note(&s, id, by, text, now_ms())?;
+            let change = flow::note(&s, id, by.clone(), text, now_ms())?;
             self.store.apply(&[change]).await?;
             let s = self.store.snapshot().await?;
             let t = s
@@ -733,8 +898,11 @@ impl Core {
             let notes = self.store.notes(id).await?;
             crate::view::task_detail(t, &s, None, notes, Vec::new())
         };
+        self.wake.notify_waiters();
         let s = self.store.snapshot().await?;
-        if let Some(holder) = s.tasks.get(&id).and_then(|t| t.assignee_id) {
+        if let Some(holder) = s.tasks.get(&id).and_then(|t| t.assignee_id)
+            && by.0 != Some(holder)
+        {
             self.tell(holder, notice::note(&task_addr(id)));
             self.pump(holder);
         }
@@ -750,144 +918,6 @@ impl Core {
             .ok_or_else(|| Error::NotFound(task_addr(id)))?;
         let notes = self.store.notes(id).await?;
         Ok(crate::view::notes(&notes))
-    }
-
-    /// 等待（设计第 9 节）：算出范围，有需要处理的立刻回 `news`；范围里
-    /// 没有还开着的任务了就回 `settled`；否则挂在 [`Core::wake`] 上等，
-    /// 每次醒来重算一遍，到点回 `timeout`——是签到，不是失败。回 `news`
-    /// 之前，结束了而调用方是它上级的任务先 [`flow::collect`] 取走结果。
-    pub async fn wait(
-        &self,
-        by: Caller,
-        watch: Watch,
-        timeout: Duration,
-    ) -> Result<WaitResult, Error> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            // 登记唤醒在先、查账在后：登记之后账上的任何变化都会叫醒这
-            // 一次等待，两头不会错过。
-            let notified = self.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(result) = self.look(&by, &watch).await? {
-                return Ok(result);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return self.sign_in(&by, &watch).await;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {}
-                _ = &mut notified => {}
-            }
-        }
-    }
-
-    /// 看一眼：有需要调用方处理的，先取走能取走的结果再回 `news`；范围
-    /// 里没有还开着的任务了，回 `settled`；都开着又暂时没事，回 `None`
-    /// 接着等下去。点名的任务查存在、查范围，在 [`wait::watch_ids`] 里。
-    async fn look(&self, by: &Caller, watch: &Watch) -> Result<Option<WaitResult>, Error> {
-        let s = self.store.snapshot().await?;
-        // 子树的根得在账上，不然整个等待就落空了。
-        if let Watch::Under(root) = watch
-            && !s.tasks.contains_key(root)
-        {
-            return Err(Error::NotFound(task_addr(*root)));
-        }
-        let ids = wait::watch_ids(&s, by.clone(), watch)?;
-        let mut tasks = Vec::new();
-        let mut actions = BTreeMap::new();
-        let mut ended = Vec::new();
-        let mut open = false;
-        for id in ids {
-            let Some(t) = s.tasks.get(&id) else { continue };
-            open |= !t.state.is_end();
-            let extra = self.block_extra(&s, t).await?;
-            if let Some(what) = wait::action_of(&s, t, &extra, now_ms()) {
-                actions.insert(task_addr(id), what.to_owned());
-            }
-            if t.state.is_end() {
-                ended.push(id);
-            }
-            tasks.push(crate::view::task(t));
-        }
-        if actions.is_empty() {
-            if !open {
-                return Ok(Some(WaitResult {
-                    reason: "settled".to_owned(),
-                    tasks,
-                    actions: BTreeMap::new(),
-                }));
-            }
-            return Ok(None);
-        }
-        // 有事要报：结束了而调用方是它上级的，先把结果取走。判定和落账
-        // 拿住写锁、对着新快照做（[`flow::collect`] 自己挡住不是上级和
-        // 取过的），免得把刚重派的任务盖回旧样子。
-        let mut collected = false;
-        if !ended.is_empty() {
-            let _write = self.write_lock.lock().await;
-            let s = self.store.snapshot().await?;
-            let changes: Vec<Change> = ended
-                .iter()
-                .filter_map(|id| flow::collect(&s, *id, by.clone(), now_ms()))
-                .collect();
-            if !changes.is_empty() {
-                self.store.apply(&changes).await?;
-                collected = true;
-            }
-        }
-        if collected {
-            self.wake.notify_waiters();
-        }
-        Ok(Some(WaitResult {
-            reason: "news".to_owned(),
-            tasks,
-            actions,
-        }))
-    }
-
-    /// 到点的签到：把范围里的任务原样报一遍，`actions` 是空的。范围检查
-    /// 和 [`Core::look`] 一个口径，等待半路被交出去的任务不外泄。
-    async fn sign_in(&self, by: &Caller, watch: &Watch) -> Result<WaitResult, Error> {
-        let s = self.store.snapshot().await?;
-        let ids = wait::watch_ids(&s, by.clone(), watch)?;
-        let tasks = ids
-            .iter()
-            .filter_map(|id| s.tasks.get(id))
-            .map(crate::view::task)
-            .collect();
-        Ok(WaitResult {
-            reason: "timeout".to_owned(),
-            tasks,
-            actions: BTreeMap::new(),
-        })
-    }
-
-    /// 一条任务的 [`wait::Extra`]：最近一次进入阻塞的时刻，和那之后上级
-    /// 写过附注没有。没阻塞的任务两样都没有。
-    async fn block_extra(&self, s: &Snapshot, t: &Task) -> Result<wait::Extra, Error> {
-        if t.state != TaskState::Blocked {
-            return Ok(wait::Extra {
-                blocked_since: None,
-                answered: false,
-            });
-        }
-        let since = self.store.last_blocked_ms(t.id).await?;
-        let answered = match since {
-            Some(since) => {
-                let superior = rules::superior_of(s, t.id);
-                self.store
-                    .notes(t.id)
-                    .await?
-                    .iter()
-                    .any(|n| n.author_id == superior.0 && n.create_time > since)
-            }
-            None => false,
-        };
-        Ok(wait::Extra {
-            blocked_since: since,
-            answered,
-        })
     }
 
     /// 插件报告一个实例没了（宿主的 [`Incoming::Gone`] 触发）：账上记成
@@ -1103,6 +1133,138 @@ impl Core {
         Ok(())
     }
 
+    /// 通知循环（设计 2026-12-15 第 6 节）：账本一变或者到了点就看一遍有没有
+    /// 要送的通知，送出去并记账；送不过去的按退避重试。常驻进程起步时挂一个。
+    pub fn start_notifier(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        tokio::spawn(async move { core.notifier().await });
+    }
+
+    async fn notifier(&self) {
+        loop {
+            // 先登记再查账：登记之后账上的变化一定会叫醒下一轮。
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.notify_once().await;
+            tokio::select! {
+                _ = tokio::time::sleep(NOTIFY_TICK) => {}
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    /// 看一遍账：算出要送的通知，逐条送；送到了记任务上的时间列，送不到
+    /// 记下退避时刻。
+    async fn notify_once(&self) {
+        let Ok(s) = self.store.snapshot().await else {
+            return;
+        };
+        let mut facts = BTreeMap::new();
+        for t in s.tasks.values() {
+            if let Some(holder) = t.assignee_id
+                && matches!(t.state, TaskState::Running | TaskState::Blocked)
+            {
+                facts.insert(
+                    t.id,
+                    Facts {
+                        last_report_ms: self
+                            .store
+                            .last_report_ms(t.id, holder)
+                            .await
+                            .ok()
+                            .flatten(),
+                        last_note_ms: self.store.last_note_ms(t.id, holder).await.ok().flatten(),
+                    },
+                );
+            }
+        }
+        let limits = Limits {
+            renotify_ms: self.config.renotify_ms(),
+            silent_default_ms: self.config.silent_default_ms(),
+        };
+        let notices = notify::plan(&s, &facts, now_ms(), &limits);
+        for n in notices {
+            if !self.retry_due(n.agent) {
+                continue;
+            }
+            let Some((plugin, runtime_id)) = s
+                .agents
+                .get(&n.agent)
+                .filter(|a| a.state != AgentState::Gone)
+                .map(|a| (a.runtime.clone(), a.runtime_id.clone().unwrap_or_default()))
+            else {
+                continue;
+            };
+            let Ok(params) = serde_json::to_value(DeliverParams {
+                instance: agent_addr(n.agent),
+                runtime_id,
+                text: n.text.clone(),
+            }) else {
+                continue;
+            };
+            match self.plugins.call(&plugin, "deliver", params).await {
+                Ok(_) => {
+                    self.retry
+                        .lock()
+                        .expect("退避表的锁没被毒")
+                        .remove(&n.agent);
+                    self.record_notice(&n, facts.get(&n.task).and_then(|f| f.last_note_ms))
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        agent = %agent_addr(n.agent),
+                        task = %task_addr(n.task),
+                        kind = ?n.kind,
+                        error = %error,
+                        "通知送不过去，稍后再试"
+                    );
+                    self.retry_backoff(n.agent);
+                }
+            }
+        }
+    }
+
+    /// 这条通知记住了没有：结果通知记送达时间，静默提醒记送达时间，附注
+    /// 通知记「这条附注已经告诉过调度 Agent」。
+    async fn record_notice(&self, n: &Notice, note_time: Option<i64>) {
+        let _write = self.write_lock.lock().await;
+        let Ok(s) = self.store.snapshot().await else {
+            return;
+        };
+        let Some(t) = s.tasks.get(&n.task) else {
+            return;
+        };
+        let mut fresh = t.clone();
+        let now = now_ms();
+        match n.kind {
+            NoticeKind::Result => fresh.result_notified_time = Some(now),
+            NoticeKind::Silent => fresh.silent_notified_time = Some(now),
+            NoticeKind::Notes => fresh.notes_notified_time = Some(note_time.unwrap_or(now)),
+        }
+        if let Err(cause) = self.store.apply(&[Change::Task(fresh, None)]).await {
+            tracing::warn!(task = %task_addr(n.task), cause = %cause, "通知记录记不进账本");
+        }
+    }
+
+    /// 这个实例的退避时间到了没有。
+    fn retry_due(&self, agent: Id) -> bool {
+        self.retry
+            .lock()
+            .expect("退避表的锁没被毒")
+            .get(&agent)
+            .is_none_or(|(at, _)| Instant::now() >= *at)
+    }
+
+    /// 送不过去：从 1 秒起每次翻倍，最长 60 秒。
+    fn retry_backoff(&self, agent: Id) {
+        let mut table = self.retry.lock().expect("退避表的锁没被毒");
+        let failed = table.get(&agent).map_or(0, |(_, n)| *n + 1);
+        let secs = RETRY_MIN_SECS.saturating_mul(1u64 << failed.min(6));
+        table.insert(agent, (Instant::now() + Duration::from_secs(secs), failed));
+    }
+
     /// 给一个实例把它该收的通知送过去。立刻返回，送达在后台进行
     /// （[`Core::deliver_pending`]）；派发用它触发（申报在后面的任务里
     /// 也走它），命令不等它。
@@ -1183,6 +1345,26 @@ impl Core {
             };
             self.record_delivery(agent_id, job.task_id, error.as_deref())
                 .await;
+            if error.is_some() {
+                // 送不过去不等谁来重新派发：退避一会儿再试，直到任务不再排队。
+                self.retry_backoff(agent_id);
+                let wait = self
+                    .retry
+                    .lock()
+                    .expect("退避表的锁没被毒")
+                    .get(&agent_id)
+                    .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                tokio::time::sleep(wait).await;
+                let still_queued = self.store.snapshot().await.is_ok_and(|s| {
+                    s.tasks.get(&job.task_id).is_some_and(|t| {
+                        t.state == TaskState::Queued && t.assignee_id == Some(agent_id)
+                    })
+                });
+                if !still_queued {
+                    return;
+                }
+            }
         }
     }
 

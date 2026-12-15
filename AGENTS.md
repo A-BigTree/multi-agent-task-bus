@@ -1,6 +1,6 @@
 # AGENTS.md — 给在本仓库工作的 AI 代理的须知
 
-多 Agent 任务总线（命令 `bus`）：以需求任务为中心串联多个 Agent 的协作。主控只管建任务和等结果，执行 Agent 只管领任务和申报，SQLite 账本是唯一记录；运行时差异全部收在插件里。需求纪要在 `docs/discussions/`，技术设计（权威）在 `docs/superpowers/specs/2026-12-10-task-bus-design.md`，插件协议长期文档在 `docs/references/plugin-protocol.md`。
+多 Agent 任务总线（命令 `bus`）：以需求任务为中心串联多个 Agent 的协作。主控只管建任务和等结果，执行 Agent 只管领任务和申报，SQLite 账本是唯一记录；运行时差异全部收在插件里。需求纪要在 `docs/discussions/`，技术设计（权威）在 `docs/superpowers/specs/2026-12-10-task-bus-design.md`，2026-12-15 的修订（改名 `tbus`、`--arg`、查询接口、需求与调度模式、推送通知取代 `wait`）在 `docs/superpowers/specs/2026-12-15-tbus-req-design.md`，插件协议长期文档在 `docs/references/plugin-protocol.md`。
 
 ## 硬性约定
 
@@ -13,8 +13,8 @@
 
 ## 依赖纪律
 
-- `crates/task_bus`（核心，bin `bus`）：决策不碰 IO；`store`（SQLite）与 `plugin`（宿主）各自只依赖 `model`，互不依赖。
-- `crates/task_bus_herdr`（herdr-core 插件，bin `bus-plugin-herdr`）：**独立 crate，`[dependencies]` 只有 serde、serde_json、tokio**（`io-std` 是唯一例外 feature），绝不依赖 `task_bus`——它是插件协议的第二个实现，独立性是它的意义。测试替身 `fake_hc`/`fake_agent` 也在这个 crate（`[[bin]]`，只用 std + serde_json）。
+- `crates/task_bus`（核心，bin `tbus`）：决策不碰 IO；`store`（SQLite）与 `plugin`（宿主）各自只依赖 `model`，互不依赖。
+- `crates/task_bus_herdr`（herdr-core 插件，bin `tbus-plugin-herdr`）：**独立 crate，`[dependencies]` 只有 serde、serde_json、tokio**（`io-std` 是唯一例外 feature），绝不依赖 `task_bus`——它是插件协议的第二个实现，独立性是它的意义。测试替身 `fake_hc`/`fake_agent` 也在这个 crate（`[[bin]]`，只用 std + serde_json）。
 - 测试找二进制一律用编译期路径 `CARGO_BIN_EXE_*`（CI 会把测试二进制摆进 `target/debug/build/…/out/`，扫目录的方式在那里不成立）。
 - SQLite 用法照约定：WAL、`busy_timeout` 5 秒、最多 5 个连接、同步级别 `Full`；`INTEGER PRIMARY KEY AUTOINCREMENT`；时间存毫秒；枚举存文字；无 `deleted` 列；不用 SQL 外键。账本打不开（迁移不符/完整性检查不过/文件损坏）就拒绝启动、原文件留着。
 - 参考仓库 `../herdr-core`（Apache-2.0）只看架构，**不拷代码**（本仓库是 MIT）；`../file-uploader-x*` 同理只参考写法。
@@ -26,7 +26,8 @@
 3. **核心没有任何运行时知识**：认人、拉起、送达、生死全部经插件协议（stdio 上一行一条 JSON，握手带协议版本）。多一种运行时 = 多一个插件，核心不改。
 4. **错误有稳定 `kind`**：`usage` 2、`not_found` 3、`unavailable` 5、`invalid_params` 6、状态冲突类 9、其余 1；stderr 恒为 `{"error":{"kind","message","hint"}}`。新增错误种类先想调用方怎么按它分支。
 5. **范围规则**：任务派出去、有人领了，子树归领的人管；创建者只看得到那一条。范围外的任务和 Agent 一律回「不存在」。重派（`queued` 且 `attempt > 1`）在派发时即交子树，首派等领取。
-6. **只认申报**：完成/失败/阻塞以执行 Agent 的 `bus task report` 为准；插件只兜底报「实例没了」（`gone`）。
+6. **只认申报**：完成/失败/阻塞以执行 Agent 的 `tbus task report` 为准；插件只兜底报「实例没了」（`gone`）。
+7. **通知由总线推送**：主控不轮询、不 `wait`（命令已删除）。总线只在三类事上通知上级——任务结束（上级 `task get` 是回执，`collected_time`）、长时间没有上报（按任务的 `silent_timeout`）、调度模式下执行方的附注；判定在 `notify.rs`，是纯函数，常驻进程里的通知循环负责送和重试。
 
 ## 领域速查
 

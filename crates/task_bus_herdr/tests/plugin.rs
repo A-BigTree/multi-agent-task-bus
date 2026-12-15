@@ -273,6 +273,45 @@ fn start_passes_label_cwd_native_params_and_survives_name_collisions_and_cjk_nam
 }
 
 #[test]
+fn start_appends_args_after_the_kind_command_and_reports_the_full_command() {
+    let f = Fixture::new();
+    let mut p = f.plugin_with_env(&[("HC_TERMINAL_ID", "t1")]);
+    p.hello(&f.herdr_config_worker()).unwrap();
+    let ok = p
+        .call(
+            "start",
+            json!({"instance": "r2", "kind": "worker", "name": "w", "cwd": f.root_str(), "env": {}, "args": ["--model", "x"]}),
+        )
+        .unwrap();
+    let run = f
+        .invocations()
+        .into_iter()
+        .find(|i| i["argv"][1] == "run")
+        .expect("有一次 run 调用");
+    let argv: Vec<&str> = run["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let cut = argv.iter().position(|a| *a == "--").unwrap();
+    let exe = env!("CARGO_BIN_EXE_fake_agent");
+    let dir = f.agent_dir_str();
+    assert_eq!(
+        &argv[cut + 1..],
+        &[exe, "worker", &dir, "--model", "x"],
+        "args 接在种类命令后面"
+    );
+    let command: Vec<&str> = ok["extra"]["command"]
+        .as_str()
+        .unwrap()
+        .split(' ')
+        .collect();
+    assert_eq!(&command[command.len() - 2..], ["--model", "x"]);
+    assert_eq!(command[0], exe, "extra.command 是实际拉起的完整命令");
+}
+
+#[test]
 fn deliver_waits_for_working_sends_to_silent_and_refuses_blocked_and_not_started() {
     let f = Fixture::new();
     let mut p = f.plugin_with_env(&[

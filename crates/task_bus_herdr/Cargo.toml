@@ -10,9 +10,9 @@ autotests = false
 name = "task_bus_herdr"
 path = "src/lib.rs"
 
-# 插件本体：`bus` 按配置里的 command 拉起这个常驻进程，靠协议说话。
+# 插件本体：`tbus` 按配置里的 command 拉起这个常驻进程，靠协议说话。
 [[bin]]
-name = "bus-plugin-herdr"
+name = "tbus-plugin-herdr"
 path = "src/main.rs"
 
 # 假执行 Agent：假 `hc` 和真 `hc` 两组测试共用的替身。注册成 bin，测试才能用
@@ -29,13 +29,13 @@ path = "tests/fake_agent.rs"
 name = "fake_hc"
 path = "tests/fake_hc.rs"
 
-# 每个测试文件注册一个目标：夹具里用 `CARGO_BIN_EXE_bus-plugin-herdr`
+# 每个测试文件注册一个目标：夹具里用 `CARGO_BIN_EXE_tbus-plugin-herdr`
 # 才能拿到编译期的插件绝对路径（CI 上测试二进制会被挪走，按目录找不成立）。
 [[test]]
 name = "plugin"
 path = "tests/plugin.rs"
 
-# 端到端（一）：真 `bus` 二进制 + 真插件 + PATH 软链的假 `hc` + 真
+# 端到端（一）：真 `tbus` 二进制 + 真插件 + PATH 软链的假 `hc` + 真
 # `fake_agent` 子进程，验证之前各自单独测过的每一环接起来仍然成立。
 [[test]]
 name = "e2e"

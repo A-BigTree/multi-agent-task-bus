@@ -1,4 +1,4 @@
-//! 端到端测试的夹具：一个能跟 `bus-plugin-herdr` 进程对话的 [`Plugin`]，
+//! 端到端测试的夹具：一个能跟 `tbus-plugin-herdr` 进程对话的 [`Plugin`]，
 //! 外加 [`wait_until`]。插件跑在只有 `PATH`、`HOME`（临时目录）加测试
 //! 自带变量的干净环境里，stdin/stdout 都接管道。
 
@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 /// 一个插件进程：写入端、读线程送来的通道、下一个 id，外加等通知时
 /// 顺手收下的回答（按 `id` 存着，下次 [`Plugin::reply`] 先查存货）。
-// 只在 plugin 测试目标里直接开插件进程；e2e 目标全走 `bus`，用不到这些，
+// 只在 plugin 测试目标里直接开插件进程；e2e 目标全走 `tbus`，用不到这些，
 // 按夹具的同一做法压住告警。
 #[allow(dead_code)]
 pub struct Plugin {
@@ -39,12 +39,12 @@ pub struct Plugin {
 
 #[allow(dead_code)]
 impl Plugin {
-    /// 运行 `bus-plugin-herdr`：环境只有 `PATH`、`HOME`（临时目录）加上
+    /// 运行 `tbus-plugin-herdr`：环境只有 `PATH`、`HOME`（临时目录）加上
     /// 传入的 `env`；stdin、stdout 接管道，stderr 原样透传（日志直接
     /// 落在测试输出里）。stdout 交给一个读线程，逐行解成 JSON 丢进通道。
     pub fn spawn(env: &BTreeMap<String, String>) -> Plugin {
         let home = TempDir::new().expect("建临时 HOME");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bus-plugin-herdr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tbus-plugin-herdr"));
         command
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -52,7 +52,7 @@ impl Plugin {
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        let mut child = command.spawn().expect("跑不起来 bus-plugin-herdr");
+        let mut child = command.spawn().expect("跑不起来 tbus-plugin-herdr");
         let stdin = child.stdin.take().expect("stdin 没接上管道");
         let stdout = child.stdout.take().expect("stdout 没接上管道");
         let (sender, receiver) = channel();
@@ -236,12 +236,12 @@ pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
 // 这条链。
 // ---------------------------------------------------------------------------
 
-/// workspace 的 `bus` 可执行文件（和 `bus-plugin-herdr` 同目录的产物）。
-pub fn bus_exe() -> PathBuf {
-    let path = Path::new(env!("CARGO_BIN_EXE_bus-plugin-herdr"))
+/// workspace 的 `tbus` 可执行文件（和 `tbus-plugin-herdr` 同目录的产物）。
+pub fn tbus_exe() -> PathBuf {
+    let path = Path::new(env!("CARGO_BIN_EXE_tbus-plugin-herdr"))
         .parent()
-        .expect("CARGO_BIN_EXE_bus-plugin-herdr 没带目录")
-        .join("bus");
+        .expect("CARGO_BIN_EXE_tbus-plugin-herdr 没带目录")
+        .join("tbus");
     if !path.exists() {
         panic!("找不到 bus：请用 cargo test --workspace 跑（它会把 workspace 的 bin 都编出来）");
     }
@@ -306,8 +306,8 @@ fn serial_lock() -> fs::File {
 }
 
 /// 一套隔离的测试环境：临时目录里放着 `bin/hc`（软链到假 hc）、假 hc 的
-/// 状态目录、fake_agent 的控制目录、`bus` 的 `TASK_BUS_HOME` 和工作目录；
-/// 外加一份子进程们共用的环境。Drop 时停掉 `bus` 常驻进程、收掉残留的
+/// 状态目录、fake_agent 的控制目录、`tbus` 的 `TASK_BUS_HOME` 和工作目录；
+/// 外加一份子进程们共用的环境。Drop 时停掉 `tbus` 常驻进程、收掉残留的
 /// holder 进程。
 // 夹具的方法覆盖任务 9–16 的全部需要（计划的预检表钉死的），当前这个
 // 测试目标还用不到一批，先压住 dead_code 告警。
@@ -321,9 +321,9 @@ pub struct Fixture {
     bin: PathBuf,
     /// 假 hc 的状态目录（`FAKE_HC_DIR`）。
     hc_dir: PathBuf,
-    /// fake_agent 的控制目录（bus.env、inbox 日志、exit-<t> 都在这里）。
+    /// fake_agent 的控制目录（tbus.env、inbox 日志、exit-<t> 都在这里）。
     agent_dir: PathBuf,
-    /// `bus` 的根目录（`TASK_BUS_HOME`，套接字在 `run/bus.sock`）。
+    /// `tbus` 的根目录（`TASK_BUS_HOME`，套接字在 `run/tbus.sock`）。
     home: PathBuf,
     /// 工作目录（`root_str()` 给 `--cwd` 用）。
     work: PathBuf,
@@ -333,7 +333,7 @@ pub struct Fixture {
 
 #[allow(dead_code)]
 impl Fixture {
-    /// 搭一套环境：建目录、软链假 hc、写 bus.env、拼环境表。
+    /// 搭一套环境：建目录、软链假 hc、写 tbus.env、拼环境表。
     pub fn new() -> Fixture {
         let root = TempDir::new().expect("建临时根目录");
         let bin = root.path().join("bin");
@@ -349,14 +349,14 @@ impl Fixture {
         }
         symlink(env!("CARGO_BIN_EXE_fake_hc"), bin.join("hc")).expect("软链不了 bin/hc");
         fs::write(
-            agent_dir.join("bus.env"),
+            agent_dir.join("tbus.env"),
             format!(
-                "BUS_BIN={}\nTASK_BUS_HOME={}\n",
-                bus_exe().display(),
+                "TBUS_BIN={}\nTASK_BUS_HOME={}\n",
+                tbus_exe().display(),
                 home.display()
             ),
         )
-        .expect("写不了 bus.env");
+        .expect("写不了 tbus.env");
         let env = BTreeMap::from([
             (
                 "PATH".to_owned(),
@@ -369,7 +369,7 @@ impl Fixture {
             ("HOME".to_owned(), home.display().to_string()),
             ("TASK_BUS_HOME".to_owned(), home.display().to_string()),
             ("FAKE_HC_DIR".to_owned(), hc_dir.display().to_string()),
-            ("BUS_BIN".to_owned(), bus_exe().display().to_string()),
+            ("TBUS_BIN".to_owned(), tbus_exe().display().to_string()),
             ("BUS_HERDR_POLL_MS".to_owned(), "50".to_owned()),
             ("FAKE_HC_STARTED_MS".to_owned(), "400".to_owned()),
         ]);
@@ -524,9 +524,12 @@ impl Fixture {
     /// `command` 指到本仓库的插件二进制、`detect = "HC_TERMINAL_ID"`、八种
     /// Agent 齐备（kind 名是测试引用的名字，模式名的映射只在这里）、
     /// `params.start = ["--no-notify"]`；`extra_bus_toml` 原样接在文件末尾。
-    /// 得在第一次 `bus` 调用之前调——常驻进程只在启动时读一次配置。
+    /// 得在第一次 `tbus` 调用之前调——常驻进程只在启动时读一次配置。
     pub fn write_herdr_config(&self, extra_bus_toml: &str) {
-        self.write_herdr_config_with_plugin(env!("CARGO_BIN_EXE_bus-plugin-herdr"), extra_bus_toml);
+        self.write_herdr_config_with_plugin(
+            env!("CARGO_BIN_EXE_tbus-plugin-herdr"),
+            extra_bus_toml,
+        );
     }
 
     /// 同上，但插件的 `command` 用调用方给的程序；
@@ -548,7 +551,7 @@ impl Fixture {
             format!(
                 "#!/bin/sh\necho $$ > '{}'\nexec '{}' \"$@\"\n",
                 self.hc_dir.join("plugin.pid").display(),
-                env!("CARGO_BIN_EXE_bus-plugin-herdr"),
+                env!("CARGO_BIN_EXE_tbus-plugin-herdr"),
             ),
         )
         .expect("写不了插件包装脚本");
@@ -624,9 +627,9 @@ impl Fixture {
         read_jsonl(&self.hc_dir.join("sent.jsonl"), "sent.jsonl")
     }
 
-    /// 跑一条 `bus` 子命令：`HC_TERMINAL_ID` 只在给了终端号时设置。
-    pub fn bus(&self, terminal: Option<&str>, args: &[&str]) -> Output {
-        let mut command = Command::new(bus_exe());
+    /// 跑一条 `tbus` 子命令：`HC_TERMINAL_ID` 只在给了终端号时设置。
+    pub fn tbus(&self, terminal: Option<&str>, args: &[&str]) -> Output {
+        let mut command = Command::new(tbus_exe());
         command.args(args).env_clear().envs(&self.env);
         if let Some(terminal) = terminal {
             command.env("HC_TERMINAL_ID", terminal);
@@ -634,36 +637,36 @@ impl Fixture {
         command.output().expect("跑不起来 bus")
     }
 
-    /// 跑一条 `bus` 子命令（自动补 `--json`），断言成功并解析 stdout。
-    pub fn bus_json(&self, terminal: Option<&str>, args: &[&str]) -> Value {
+    /// 跑一条 `tbus` 子命令（自动补 `--json`），断言成功并解析 stdout。
+    pub fn tbus_json(&self, terminal: Option<&str>, args: &[&str]) -> Value {
         let mut full = args.to_vec();
         full.push("--json");
-        let out = self.bus(terminal, &full);
+        let out = self.tbus(terminal, &full);
         assert!(
             out.status.success(),
-            "bus {args:?} 失败了（{}）：{}",
+            "tbus {args:?} 失败了（{}）：{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
             panic!(
-                "bus {args:?} 的 stdout 不是 JSON（{error}）：{}",
+                "tbus {args:?} 的 stdout 不是 JSON（{error}）：{}",
                 String::from_utf8_lossy(&out.stdout)
             )
         })
     }
 
-    /// 跑一条 `bus` 子命令，断言失败，回退出码和 stderr 里的 `error` 对象。
-    pub fn bus_err(&self, terminal: Option<&str>, args: &[&str]) -> (i32, Value) {
-        let out = self.bus(terminal, args);
+    /// 跑一条 `tbus` 子命令，断言失败，回退出码和 stderr 里的 `error` 对象。
+    pub fn tbus_err(&self, terminal: Option<&str>, args: &[&str]) -> (i32, Value) {
+        let out = self.tbus(terminal, args);
         assert!(
             !out.status.success(),
-            "bus {args:?} 竟然成功了：{}",
+            "tbus {args:?} 竟然成功了：{}",
             String::from_utf8_lossy(&out.stdout)
         );
         let parsed: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|error| {
             panic!(
-                "bus {args:?} 的 stderr 不是 JSON（{error}）：{}",
+                "tbus {args:?} 的 stderr 不是 JSON（{error}）：{}",
                 String::from_utf8_lossy(&out.stderr)
             )
         });
@@ -674,8 +677,8 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         // 先停 bus 常驻进程（没有就直接成功），等套接字消失。
-        let _ = self.bus(None, &["server", "stop"]);
-        let sock = self.home.join("run").join("bus.sock");
+        let _ = self.tbus(None, &["server", "stop"]);
+        let sock = self.home.join("run").join("tbus.sock");
         let deadline = Instant::now() + Duration::from_secs(5);
         while sock.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));

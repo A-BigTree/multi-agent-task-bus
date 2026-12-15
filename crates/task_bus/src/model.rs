@@ -118,6 +118,17 @@ impl FromStr for TaskState {
     }
 }
 
+/// 任务的种类：普通任务，还是需求（调度模式的根）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub enum TaskType {
+    /// 普通任务。
+    Task,
+    /// 需求：一条根任务，它的持有者是调度 Agent。
+    Req,
+}
+
 /// Agent 的生命周期状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
@@ -199,8 +210,18 @@ pub struct Task {
     pub update_time: i64,
     /// 到终态的时间。
     pub ended_time: Option<i64>,
-    /// 归属任务收走结果的时间。
+    /// 归属任务收走结果的时间；也是「结果已通知到上级」的回执。
     pub collected_time: Option<i64>,
+    /// 普通任务还是需求。
+    pub task_type: TaskType,
+    /// 这条任务的静默时限（毫秒）；空表示用配置的默认值。
+    pub silent_timeout: Option<i64>,
+    /// 结果通知最近一次送进运行时的时间。
+    pub result_notified_time: Option<i64>,
+    /// 静默提醒最近一次送出去的时间。
+    pub silent_notified_time: Option<i64>,
+    /// 调度模式下，已通知给调度 Agent 的附注里最晚一条的时间。
+    pub notes_notified_time: Option<i64>,
 }
 
 /// 任务下的一条备注。

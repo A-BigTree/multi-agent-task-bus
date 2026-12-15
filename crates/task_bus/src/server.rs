@@ -63,7 +63,7 @@ async fn run(paths: Paths) -> io::Result<()> {
     let _ = std::fs::remove_file(paths.root.join("run").join("start-error.json"));
 
     let (log_writer, log_guard) =
-        tracing_appender::non_blocking(tracing_appender::rolling::never(&paths.logs, "bus.log"));
+        tracing_appender::non_blocking(tracing_appender::rolling::never(&paths.logs, "tbus.log"));
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(log_writer)
@@ -81,6 +81,7 @@ async fn run(paths: Paths) -> io::Result<()> {
     // Register 记一笔，种类的事实来源是宿主手里的连接，不建第二份缓存。
     // 它先于稳定等待跑起来：插件要在等待里完成重启，稳定才算数。
     let consumer = Arc::clone(&core);
+    core.start_notifier();
     tokio::spawn(async move {
         while let Some(event) = incoming.recv().await {
             match event {
@@ -185,7 +186,8 @@ async fn wait_until_settled(host: &Host, config: &Config) {
     }
 }
 
-/// 一条连接：第一条消息必须是 `hello`，之后逐条分派；`server.stop` 回完就收摊。
+/// 一条连接：逐条分派请求，`hello` 不是必需的（看板直接调查询方法）；
+/// `server.stop` 回完就收摊。
 struct Connection {
     stream: UnixStream,
     core: Arc<Core>,
@@ -203,7 +205,6 @@ impl Connection {
         };
         let (reader, mut writer) = tokio::io::split(self.stream);
         let mut lines = BufReader::new(reader).lines();
-        let mut first = true;
         while let Ok(Some(line)) = lines.next_line().await {
             let Some((id, method, params)) = parse_request(&line) else {
                 let reply = rpc::response(
@@ -215,17 +216,6 @@ impl Connection {
                 }
                 continue;
             };
-            if first {
-                first = false;
-                if method != "hello" {
-                    let reply = rpc::response(
-                        id,
-                        Err(RpcError::invalid_request("连接的第一条消息必须是 hello")),
-                    );
-                    let _ = write_reply(&mut writer, &reply).await;
-                    return;
-                }
-            }
             let result = api::dispatch(&call, &method, params).await;
             let stopping = method == "server.stop" && result.is_ok();
             if stopping {

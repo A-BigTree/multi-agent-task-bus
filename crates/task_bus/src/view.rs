@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::model::{
-    Agent, AgentOrigin, AgentState, Event, Note, Task, TaskState, agent_addr, task_addr,
+    Agent, AgentOrigin, AgentState, Event, Note, Task, TaskState, TaskType, agent_addr, task_addr,
 };
 use crate::runtime::rules;
 use crate::store::Snapshot;
@@ -97,6 +97,24 @@ pub struct TaskView {
     pub ended: bool,
     /// 结果被上级取走了没有。
     pub collected: bool,
+    /// `task` 或 `req`。
+    #[serde(rename = "type")]
+    #[schemars(rename = "type")]
+    pub task_type: String,
+    /// 所属需求的地址，没有就是没有。
+    pub requirement: Option<String>,
+    /// 所属需求的调度 Agent 的地址；需求没有被持有没有就是没有。
+    pub scheduler: Option<String>,
+    /// 创建的时刻，毫秒。
+    pub create_time: i64,
+    /// 最近一次更新的时刻，毫秒。
+    pub update_time: i64,
+    /// 结束的时刻，毫秒；没结束是 `null`。
+    pub ended_time: Option<i64>,
+    /// 附注的条数。
+    pub notes: i64,
+    /// 这条任务的静默时限，分钟；没有按任务指定过就是 `null`。
+    pub silent_timeout: Option<i64>,
 }
 
 /// 一条前置任务现在的状态。
@@ -150,8 +168,10 @@ pub struct TaskDetailView {
     pub events: Vec<EventView>,
 }
 
-/// 一条任务记录换成视图。
-pub fn task(t: &Task) -> TaskView {
+/// 一条任务记录换成视图；所属需求和调度 Agent 要看整本账，`notes` 是附注条数。
+pub fn task(t: &Task, s: &Snapshot, notes: i64) -> TaskView {
+    let requirement = rules::requirement_of(s, t.id);
+    let scheduler = requirement.and_then(|req| rules::scheduler_of(s, req));
     TaskView {
         id: task_addr(t.id),
         title: t.title.clone(),
@@ -166,6 +186,85 @@ pub fn task(t: &Task) -> TaskView {
         delivery_error: t.delivery_error.clone(),
         ended: t.state.is_end(),
         collected: t.collected_time.is_some(),
+        task_type: match t.task_type {
+            TaskType::Task => "task",
+            TaskType::Req => "req",
+        }
+        .to_owned(),
+        requirement: requirement.map(task_addr),
+        scheduler: scheduler.map(agent_addr),
+        create_time: t.create_time,
+        update_time: t.update_time,
+        ended_time: t.ended_time,
+        notes,
+        silent_timeout: t.silent_timeout.map(|ms| ms / 60_000),
+    }
+}
+
+/// 一个需求下全部后代按状态的计数。
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReqCounts {
+    /// 全部后代的数量，不含需求自己。
+    pub total: i64,
+    /// 还没结束的。
+    pub open: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub lost: i64,
+    pub cancelled: i64,
+}
+
+/// 一条需求（`type` 是 `req` 的根任务）的线上形状。
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReqView {
+    /// `j1` 这样的地址。
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub state: String,
+    /// 调度 Agent 的地址，需求没有被持有没有就是没有。
+    pub scheduler: Option<String>,
+    /// 全部后代按状态的计数。
+    pub counts: ReqCounts,
+    pub create_time: i64,
+    pub update_time: i64,
+    pub ended_time: Option<i64>,
+}
+
+/// 一条需求换成视图：后代计数要把整棵子树数一遍。
+pub fn req(req: &Task, s: &Snapshot) -> ReqView {
+    let mut counts = ReqCounts {
+        total: 0,
+        open: 0,
+        done: 0,
+        failed: 0,
+        lost: 0,
+        cancelled: 0,
+    };
+    for t in s
+        .tasks
+        .values()
+        .filter(|t| t.id != req.id && rules::in_subtree(s, req.id, t.id))
+    {
+        counts.total += 1;
+        match t.state {
+            TaskState::Done => counts.done += 1,
+            TaskState::Failed => counts.failed += 1,
+            TaskState::Lost => counts.lost += 1,
+            TaskState::Cancelled => counts.cancelled += 1,
+            _ => counts.open += 1,
+        }
+    }
+    ReqView {
+        id: task_addr(req.id),
+        title: req.title.clone(),
+        summary: req.summary.clone(),
+        state: task_state_word(req.state),
+        scheduler: rules::scheduler_of(s, req.id).map(agent_addr),
+        counts,
+        create_time: req.create_time,
+        update_time: req.update_time,
+        ended_time: req.ended_time,
     }
 }
 
@@ -192,7 +291,7 @@ pub fn task_detail(
     events: Vec<Event>,
 ) -> TaskDetailView {
     TaskDetailView {
-        task: task(t),
+        task: task(t, s, task_notes.len() as i64),
         description,
         result: t.result.clone(),
         blocked_by: t

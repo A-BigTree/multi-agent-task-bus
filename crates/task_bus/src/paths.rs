@@ -29,8 +29,8 @@ impl Paths {
     pub fn from_root(root: PathBuf) -> Paths {
         let run = root.join("run");
         Paths {
-            socket: run.join("bus.sock"),
-            lock: run.join("bus.lock"),
+            socket: run.join("tbus.sock"),
+            lock: run.join("tbus.lock"),
             db: root.join("db").join("ledger.db"),
             config: root.join("config").join("config.toml"),
             logs: root.join("logs"),
@@ -91,8 +91,8 @@ mod tests {
     #[test]
     fn the_root_holds_config_db_logs_and_run() {
         let p = Paths::from_root(PathBuf::from("/x/task-bus"));
-        assert_eq!(p.socket, Path::new("/x/task-bus/run/bus.sock"));
-        assert_eq!(p.lock, Path::new("/x/task-bus/run/bus.lock"));
+        assert_eq!(p.socket, Path::new("/x/task-bus/run/tbus.sock"));
+        assert_eq!(p.lock, Path::new("/x/task-bus/run/tbus.lock"));
         assert_eq!(p.db, Path::new("/x/task-bus/db/ledger.db"));
         assert_eq!(p.config, Path::new("/x/task-bus/config/config.toml"));
         assert_eq!(p.logs, Path::new("/x/task-bus/logs"));

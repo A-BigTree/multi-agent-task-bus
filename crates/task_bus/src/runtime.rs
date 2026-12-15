@@ -1037,7 +1037,9 @@ impl Core {
                 changes.extend(flow::instance_gone(&s, a.id, "插件已移除", now));
             }
             // 不可用的插件：它名下拉起中的记录收口——拉起没有完成，标 gone；
-            // 实例若其实起来了，等插件回来 probe 时对上。
+            // 实例若其实起来了，标 gone 后进不了 probe 名单，本程序内不会
+            // 重新认领——用户按 `hc ls --all --label task-bus=<编号>` 手动
+            // 核对和清理（见 SKILL.md）。
             for a in s.agents.values().filter(|a| {
                 a.state == AgentState::Starting
                     && self.plugins.state(&a.runtime) == PluginState::Unavailable

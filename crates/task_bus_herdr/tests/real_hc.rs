@@ -19,7 +19,8 @@
 //! - **绝不停也不重启 core**：没有 `hc server stop/restart`（`bus server
 //!   stop` 停的是测试自己的总线常驻进程，两码事）。
 //! - **零 LLM 费用**：Agent 全部由 `fake_agent` 扮演（真 OSC 7501），配置
-//!   里没有任何真实 Agent 命令。
+//!   里没有任何真实 Agent 命令。唯一的例外是文件末尾 `#[ignore]` 的真实
+//!   Agent 冒烟：须人同意、设了 `TASK_BUS_SMOKE_AGENT_CMD` 才会跑。
 //! - **清理走 RAII**：[`RealHc::drop`] 先停测试隔离的 `bus`，再只对登记的
 //!   地址逐个 `hc kill` + `hc rm`（已不存在的忽略）；测试失败也照清。
 
@@ -81,6 +82,13 @@ impl RealHc {
     /// 都打印跳过并回 `None`（测试体 `let Some(..) else { return }` 放行）。
     /// 探活只读不写：绝不借 `hc` 命令问 core 在不在。
     pub fn try_enter() -> Option<RealHc> {
+        Self::try_enter_with("")
+    }
+
+    /// 同 [`RealHc::try_enter`]，但 `extra_config` 原样接在 config.toml 的
+    /// 末尾：真实 Agent 的冒烟测试靠它把 `TASK_BUS_SMOKE_AGENT_CMD` 那个
+    /// 种类加进配置。
+    pub fn try_enter_with(extra_config: &str) -> Option<RealHc> {
         let _serial = SERIES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -113,13 +121,18 @@ impl RealHc {
             socket.display(),
             hc.display()
         );
-        Some(RealHc::enter(_serial, hc, socket))
+        Some(RealHc::enter(_serial, hc, socket, extra_config))
     }
 
     /// 探活已过：搭隔离环境、自建带 `task-bus=` label 的隔离主控终端、等它
     /// 活着。环境搭不起来就 panic——探活已过还搭不起来是真实的问题，该
     /// 响亮地红；主控一建出来就登记，之后任何一步 panic，Drop 照样清干净。
-    fn enter(serial: MutexGuard<'static, ()>, hc: PathBuf, socket: PathBuf) -> RealHc {
+    fn enter(
+        serial: MutexGuard<'static, ()>,
+        hc: PathBuf,
+        socket: PathBuf,
+        extra_config: &str,
+    ) -> RealHc {
         // 红线：不继承开发机 shell 的 HC_TERMINAL_ID。守卫的三个测试被
         // `_serial` 串成一前一后，此刻没有别的研究这个进程环境的线程。
         unsafe { std::env::remove_var("HC_TERMINAL_ID") };
@@ -149,11 +162,12 @@ impl RealHc {
         .expect("写不了 bus.env");
         // 插件配置和默认套件同一种（common 的种类表）：command 指到真插件、
         // hc = "hc" 走真 hc、detect = "HC_TERMINAL_ID"、ready_timeout = 5、
-        // params.start = ["--no-notify"]。
+        // params.start = ["--no-notify"]；冒烟测试的 `extra_config` 原样接在
+        // 末尾（多出一个真命令的种类）。
         let config = herdr_config_text(
             env!("CARGO_BIN_EXE_bus-plugin-herdr"),
             &agent_dir.display().to_string(),
-            "",
+            extra_config,
         );
         fs::write(home.join("config").join("config.toml"), config).expect("写不了 config.toml");
         // 子进程共用环境：hc 的目录插在 PATH 最前（配置里 hc = "hc" 必须解到
@@ -622,4 +636,79 @@ fn real_hc_events_report_gone_and_restart_reconciles_by_label() {
     wait_until("对账重挂盯梢后 kill 触发 gone", || {
         g.bus_json(&["agent", "ls"])[2]["state"] == "gone"
     });
+}
+
+/// 真实 Agent 冒烟：读 TASK_BUS_SMOKE_AGENT_CMD（空格分隔的启动命令，如
+/// "mf -m glm-5.4"）作为真实 Agent，走一遍「建 Agent → 建任务派发 → wait →
+/// 取结果 → 停 Agent」。花钱，跑之前须经人同意（先去 ask 人，再
+/// cargo test --workspace -- --ignored）。
+#[ignore = "真实 Agent 冒烟测试花钱，跑之前须经人同意"]
+#[test]
+fn real_agent_smoke_test() {
+    let raw = match std::env::var("TASK_BUS_SMOKE_AGENT_CMD") {
+        Ok(raw) if !raw.trim().is_empty() => raw,
+        _ => {
+            println!(
+                "real_agent_smoke：没设 TASK_BUS_SMOKE_AGENT_CMD（真实 Agent 的启动命令，\
+                 空格分隔，如 \"mf -m glm-5.4\"），跳过。它花钱，先去问人同意了，\
+                 再 cargo test --workspace -- --ignored"
+            );
+            return;
+        }
+    };
+    // 种类 smoke：环境变量按空白切分当拉起命令，接在默认配置末尾（TOML
+    // 基本字符串和 JSON 字符串同一套转义，借 serde_json 生成，同 common）。
+    let quoted = raw
+        .split_whitespace()
+        .map(|piece| serde_json::to_string(piece).expect("命令片段转不成字符串字面量"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = format!(
+        "\n[plugin.herdr-core.agent.smoke]\nsummary = \"真 Agent 冒烟\"\ncommand = [{quoted}]\n"
+    );
+    let Some(mut g) = RealHc::try_enter_with(&extra) else {
+        return;
+    };
+    // 1. 建真实 Agent（smoke 种类）
+    let r2 = g.bus_json(&[
+        "agent",
+        "create",
+        "smoke",
+        "--cwd",
+        &g.root_str(),
+        "--name",
+        "bus-smoke-w1",
+    ]);
+    let t2 = g.track(r2["runtime_id"].as_str().unwrap());
+    // 2. 建任务并派发：让真 Agent 干完把结果写回
+    g.bus_json(&[
+        "task",
+        "add",
+        "冒烟",
+        "--summary",
+        "做完之后报 done，并把你做成的事写成一句话放进结果",
+        "--to",
+        "r2",
+    ]);
+    // 3. 等它干完（真 Agent 慢，给 300 秒）
+    let w = g.bus_json(&["wait", "--timeout", "300"]);
+    assert_eq!(
+        (
+            w["reason"].as_str().unwrap(),
+            w["actions"]["j1"].as_str().unwrap()
+        ),
+        ("news", "ended")
+    );
+    // 4. 取结果：状态要到 done，结果非空（内容是真 Agent 自己写的，只打印不断言）
+    let got = g.bus_json(&["task", "get", "j1"]);
+    assert_eq!(got["state"], "done");
+    assert!(
+        got["result"].as_str().is_some_and(|text| !text.is_empty()),
+        "真 Agent 没交回结果：{}",
+        got["result"]
+    );
+    println!("real_agent_smoke：真 Agent 交回的结果：{}", got["result"]);
+    // 5. 停 Agent（Drop 再兜底清理登记的终端）
+    assert_eq!(g.bus_json(&["agent", "stop", "r2"])["state"], "gone");
+    assert_eq!(g.hc_err(&["get", "--json", &t2])["kind"], "not_found");
 }

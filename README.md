@@ -29,7 +29,7 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 使用
 
-构建：`cargo build --release`，产物是 `target/release/bus` 和 `target/release/bus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`，二进制装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH。
+构建：`cargo build --release`，产物是 `target/release/bus` 和 `target/release/bus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`bus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/bus-plugin-herdr/`，脚本最后会打印现成的配置段。
 
 配置在根目录的 `config/config.toml`，根目录缺省是 `~/.task-bus`，也可以用环境变量 `TASK_BUS_HOME` 指到别处。最小的一份，以 herdr-core 运行时为例：
 
@@ -38,7 +38,7 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 wait_timeout = 180              # bus wait 一次最多等多久（秒），缺省 180
 
 [plugin.herdr-core]
-command = ["bus-plugin-herdr"]  # 插件的拉起命令，不在 PATH 上就写绝对路径
+command = ["/absolute/path/to/bus-plugin-herdr"]  # 插件的拉起命令；装到 PATH 上可只写名字
 detect = "HC_TERMINAL_ID"       # 总线靠这个变量认调用方是谁（见下）
 hc = "hc"                       # herdr 运行时的命令行入口，缺省就是 hc
 ready_timeout = 30              # 拉起之后等 Agent 就绪的秒数，缺省 30

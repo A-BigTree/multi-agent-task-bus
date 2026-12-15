@@ -80,6 +80,13 @@
           "extra": {
             "description": "插件报的扩展信息，没有就是空对象。"
           },
+          "gone_reason": {
+            "description": "不在了的原因，活着的时候是没有的。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "`r1` 这样的地址。",
             "type": "string"
@@ -931,6 +938,14 @@
             "kind": "unavailable"
           },
           "message": "unavailable"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "hint": "",
+            "kind": "gone"
+          },
+          "message": "gone"
         }
       ],
       "name": "agent.create",

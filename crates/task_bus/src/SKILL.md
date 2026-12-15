@@ -21,8 +21,9 @@
 什么时候用：手头的活要分给下级去做。
 
 `--json` 后的字段：`id`（`r2` 这样的编号）、`name`、`runtime`（插件名）、
-`runtime_id`（运行时那边的标识）、`state`、`origin`（`created`）、
-`owner`（创建者的编号）、`under_task`、`cwd`、`extra`、`busy`。
+`runtime_id`（运行时那边的标识）、`state`、`gone_reason`（不在的原因，
+活着就是没有）、`origin`（`created`）、`owner`（创建者的编号）、
+`under_task`、`cwd`、`extra`、`busy`。
 
 ## bus agent ls
 
@@ -33,7 +34,10 @@
 
 `--json` 后的字段：数组，每项同 `bus agent create` 的返回；`origin` 是
 `joined`（自己加进来的）或 `created`（总线拉起的），`busy` 表示手上
-有没有正在干的活。
+有没有正在干的活，`gone_reason` 是不在的原因。插件起不来时，它名下
+拉起中的记录会在对账时标成 `gone`，`gone_reason` 是「插件不可用，拉起
+没有完成」；实例若其实起来了，用 `hc ls --all --label task-bus=<编号>`
+找到后手停。
 
 ## bus agent kinds
 
@@ -48,12 +52,14 @@
 ## bus agent stop <r>
 
 让插件停掉这个实例，账本记成 `gone`。谁能停：创建它的人、它自己、
-操作者，以及它所在任务子树的经手人。不在的不能再停（`gone`，退出
-码 9）。名下的任务不会跟着消失，要继续就得重派。
+操作者，以及它所在任务子树的经手人。拉起中的也能停，记的原因是
+「拉起中断，手动停止」。不在的不能再停（`gone`，退出码 9）。名下的
+任务不会跟着消失，要继续就得重派。
 
 什么时候用：下级卡死了，或者活干完收摊。
 
-`--json` 后的字段：同 `bus agent create`，`state` 是 `gone`。
+`--json` 后的字段：同 `bus agent create`，`state` 是 `gone`，
+`gone_reason` 是停掉的原因。
 
 ## bus agent claim <r>
 
@@ -178,7 +184,7 @@ Agent 的事：操作者和自己加进来的终端领不了（`usage`，退出�
 ## bus wait [j]… [--under j] [--timeout 秒]
 
 等范围内的任务出现需要调用方处理的事就回话，或者等到点。范围缺省是
-「自己这一层」：自己建的任务，操作者看整本账；给位置参数（`j1` 这样的
+「自己这一层」：上级是我的任务，操作者看整本账；给位置参数（`j1` 这样的
 编号）就只等点名的这几条，结束了、结果被取走了的也一直看着；`--under j`
 只等某个任务的子树（不含它自己）。`--timeout` 是最多等多少秒，不给就读
 配置（`[bus] wait_timeout`，缺省 180）。范围里没有还开着的任务时立刻回，

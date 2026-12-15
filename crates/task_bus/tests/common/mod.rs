@@ -64,6 +64,16 @@ impl Session {
         std::fs::write(self.root().join("home/config/config.toml"), text).expect("写配置");
     }
 
+    /// 和 [`Session::config`] 一样，另外加一行 `detect = "<detect>"`：
+    /// 插件在配置里声明总线要在握手前认的 ID 变量。
+    pub fn config_detect(&self, mode: &str, detect: &str) {
+        let text = format!(
+            "[plugin.fake]\ncommand = ['{}', '--fake-plugin', '{mode}']\ndetect = \"{detect}\"\n",
+            fake_plugin_exe().display()
+        );
+        std::fs::write(self.root().join("home/config/config.toml"), text).expect("写配置");
+    }
+
     /// 跑一把 `bus`，喂它 stdin。
     pub fn bus(&self, args: &[&str]) -> Output {
         self.bus_in(args, b"")
@@ -131,7 +141,7 @@ impl Session {
         );
         (
             output.status.code().unwrap_or(-1),
-            parse_error(args, &output.stderr),
+            parse_error(&output.stderr),
         )
     }
 
@@ -146,7 +156,7 @@ impl Session {
         );
         (
             output.status.code().unwrap_or(-1),
-            parse_error(args, &output.stderr),
+            parse_error(&output.stderr),
         )
     }
 
@@ -223,15 +233,10 @@ fn parse_json(args: &[&str], stdout: &str) -> Value {
     })
 }
 
-/// 断言失败之后的 stderr 解出 `error` 对象。
-fn parse_error(args: &[&str], stderr: &str) -> Value {
-    let value: Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|error| {
-        panic!(
-            "`bus {}` 的 stderr 不是 JSON（{error}）：{:?}",
-            args.join(" "),
-            stderr
-        )
-    });
+/// 失败输出的 stderr 解出 `error` 对象。
+pub fn parse_error(stderr: &str) -> Value {
+    let value: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("`bus` 的 stderr 不是 JSON（{error}）：{stderr:?}"));
     value["error"].clone()
 }
 
@@ -251,6 +256,18 @@ pub fn delivered(s: &Session) -> Vec<Value> {
 /// 到目前为止送达的条数。
 pub fn deliver_count(s: &Session) -> usize {
     delivered(s).len()
+}
+
+/// 假插件 `starts.jsonl` 里记下的每一次拉起，按行解析。
+pub fn starts(s: &Session) -> Vec<Value> {
+    s.read("starts.jsonl")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("starts.jsonl 里有读不懂的一行（{error}）：{line}"))
+        })
+        .collect()
 }
 
 /// 写好配置，把 `t1` 和 `t2` 写进名单，以 `t1` 的身份建一个执行 Agent

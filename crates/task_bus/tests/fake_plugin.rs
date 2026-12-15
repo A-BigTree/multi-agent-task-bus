@@ -17,7 +17,16 @@
 //! - `crash-once`：第一次启动时登记完就退出，留下记号文件；之后和 `ok` 一样。
 //! - `crash-after-start`：第一次收到 `start` 时先把实例记进 `started`，
 //!   然后不回话直接退出；被重新拉起后和 `ok` 一样。
+//! - `crash-and-stay-down`：第一次收到 `start` 时先把实例记进 `started`、
+//!   留下记号文件 `crashed-start`，然后不回话直接退出；被重新拉起后
+//!   握手回协议 99，这次握手也过不去，插件从此不可用。
+//! - `die-before-hello`：一启动就退出，不读输入，握手必然失败。
 //! - `hang-start`、`hang-deliver`：对应的请求永远不回。
+//! - `slow-start`：和 `ok` 一样，另外 `start` 先睡 `FAKE_PLUGIN_SLOW_MS`
+//!   毫秒（缺省 600）再照常回答，好让总线在拉起回来之前把记录停掉。
+//! - `slow-start-late`：和 `ok` 一样，另外 `start` 的应答由后台线程睡
+//!   `FAKE_PLUGIN_SLOW_MS` 毫秒（缺省 600）之后再写——主循环不等它，
+//!   排队的 `stop` 会先被处理并应答，`start` 的应答晚到（停先落地的次序）。
 //! - `noisy`：和 `ok` 一样，另外 `start` 回两次、再报一条实例编号 `r999`
 //!   的 `gone`；收到 `deliver` 时对真正的实例发两条一样的 `gone`。
 
@@ -36,9 +45,23 @@ fn main() {
         std::process::exit(0);
     };
     match mode.as_str() {
-        "ok" | "bad-version" | "bad-version-exit" | "fail-start" | "blocked" | "swallow"
-        | "gone-on-file" | "crash-once" | "crash-after-start" | "hang-start" | "hang-deliver"
-        | "noisy" => {
+        // die-before-hello：一启动就退出，不读输入，握手必然失败。
+        "die-before-hello" => std::process::exit(0),
+        "ok"
+        | "bad-version"
+        | "bad-version-exit"
+        | "fail-start"
+        | "blocked"
+        | "swallow"
+        | "gone-on-file"
+        | "crash-once"
+        | "crash-after-start"
+        | "crash-and-stay-down"
+        | "hang-start"
+        | "hang-deliver"
+        | "noisy"
+        | "slow-start"
+        | "slow-start-late" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
             }
@@ -49,7 +72,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、hang-start、hang-deliver、noisy"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、crash-and-stay-down、hang-start、hang-deliver、die-before-hello、noisy、slow-start、slow-start-late"
             );
             std::process::exit(2);
         }
@@ -77,6 +100,23 @@ fn serve(mode: &str) {
         if (mode == "hang-start" && method == "start")
             || (mode == "hang-deliver" && method == "deliver")
         {
+            continue;
+        }
+        // slow-start-late：start 照 ok 一样记账，应答交给后台线程睡够
+        // FAKE_PLUGIN_SLOW_MS 毫秒（缺省 600）再写（write_line 每次上锁，
+        // 和主循环错开写）；主循环对这条请求不再应答，排队的 stop 会先
+        // 被处理并应答，start 的应答晚到——停先落地的次序。
+        if mode == "slow-start-late" && method == "start" {
+            let ok = start(&request["params"]);
+            let reply = json!({"id": id, "ok": ok, "error": null});
+            std::thread::spawn(move || {
+                let ms = std::env::var("FAKE_PLUGIN_SLOW_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(600);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let _ = write_line(&reply);
+            });
             continue;
         }
         let reply = match handle(mode, &method, &request["params"]) {
@@ -164,11 +204,16 @@ fn watch_gone() {
 fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
     match method {
         "hello" => {
-            let protocol = if mode == "bad-version" || mode == "bad-version-exit" {
+            let mut protocol = if mode == "bad-version" || mode == "bad-version-exit" {
                 99
             } else {
                 1
             };
+            // crash-and-stay-down：第一次已经退过（记号在），再被拉起就回
+            // 协议 99，这次握手也过不去，插件从此标成不可用。
+            if mode == "crash-and-stay-down" && !read_state("crashed-start").trim().is_empty() {
+                protocol = 99;
+            }
             Ok(json!({
                 "protocol": protocol,
                 "detect": {"id_env": "HC_TERMINAL_ID", "env": []},
@@ -179,10 +224,25 @@ fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
             if mode == "fail-start" {
                 Err(json!({"kind": "spawn_failed", "message": "起不来", "hint": ""}))
             } else {
+                // slow-start：先把拉起拖住再回话（FAKE_PLUGIN_SLOW_MS 毫秒，
+                // 缺省 600），总线就有机会在拉起回来之前把这条记录停掉。
+                if mode == "slow-start" {
+                    let ms = std::env::var("FAKE_PLUGIN_SLOW_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(600);
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 let ok = start(params);
                 // crash-after-start：实例记下了，回话不发了，进程直接退；
                 // 再被拉起就和 ok 一样。
                 if mode == "crash-after-start" && read_state("crashed-start").trim().is_empty() {
+                    append_state("crashed-start", "1");
+                    std::process::exit(0);
+                }
+                // crash-and-stay-down：同样先把实例记下、退出去（留记号）；
+                // 再被拉起握手回协议 99（看 hello 那一臂），这次拉起成不了。
+                if mode == "crash-and-stay-down" && read_state("crashed-start").trim().is_empty() {
                     append_state("crashed-start", "1");
                     std::process::exit(0);
                 }
@@ -221,13 +281,17 @@ fn identify(params: &Value) -> Value {
     }
 }
 
-/// 实例编号 `r<n>` 换成运行时 `t<n>`，并把运行时记进 `started`。
+/// 实例编号 `r<n>` 换成运行时 `t<n>`，把运行时记进 `started`，再把
+/// `{"instance": …, "env": …}` 追加进 `starts.jsonl` 备查；回答带一份
+/// 插件自己定义的 `extra`，总线原样记进 Agent 记录。
 fn start(params: &Value) -> Value {
     let instance = params["instance"].as_str().unwrap_or_default();
     let number = instance.strip_prefix('r').unwrap_or(instance);
     let runtime_id = format!("t{number}");
     append_state("started", &runtime_id);
-    json!({"runtime_id": runtime_id})
+    let line = json!({"instance": params["instance"], "env": params["env"]});
+    append_state("starts.jsonl", &line.to_string());
+    json!({"runtime_id": runtime_id, "extra": {"tool": "echo", "from": "fake"}})
 }
 
 /// 把 `{"instance": …, "text": …}` 追加进 `delivered.jsonl`。

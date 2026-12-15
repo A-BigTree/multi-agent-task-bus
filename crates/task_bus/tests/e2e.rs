@@ -89,7 +89,7 @@ fn a_terminal_the_plugin_claims_is_recorded_once_as_a_joined_agent() {
     assert_eq!(
         s.json(&["agent", "ls", "--json"]),
         json!([{"id":"r1","name":"","runtime":"fake","runtime_id":"t1",
-        "state":"idle","origin":"joined","owner":null,"under_task":null,"cwd":"/repo","extra":{},"busy":false}])
+        "state":"idle","gone_reason":null,"origin":"joined","owner":null,"under_task":null,"cwd":"/repo","extra":{},"busy":false}])
     );
     std::fs::write(s.fake_dir().join("agents"), "t1\nt9\n").unwrap();
     s.as_terminal(Some("t9"));
@@ -134,6 +134,28 @@ fn a_declared_variable_whose_plugin_is_down_is_an_error_not_the_operator() {
 }
 
 #[test]
+fn a_config_declared_variable_is_checked_before_the_handshake() {
+    let mut s = Session::new();
+    s.config_detect("die-before-hello", "HC_TERMINAL_ID");
+    s.as_terminal(Some("t1"));
+    let (code, err) = s.err(&["agent", "ls"]);
+    assert_eq!(
+        (code, err["kind"].as_str().unwrap()),
+        (5, "unavailable"),
+        "带着它的调用方不能被当成操作者"
+    );
+    assert_eq!(
+        task_bus::client::hello(&s.paths()).unwrap().identity_env,
+        ["HC_TERMINAL_ID"]
+    );
+    s.as_terminal(None);
+    assert!(
+        s.bus(&["agent", "ls"]).status.success(),
+        "没有这个变量的调用方照常是操作者"
+    );
+}
+
+#[test]
 fn creating_an_agent_records_the_mapping_the_plugin_reports() {
     let mut s = Session::new();
     let (r2, t2) = master_and_worker(&mut s, "ok");
@@ -148,6 +170,23 @@ fn creating_an_agent_records_the_mapping_the_plugin_reports() {
         ("t2", "created", "r1")
     );
     assert_eq!(s.read("started"), "t2\n");
+}
+
+#[test]
+fn start_carries_the_caller_vars_and_the_plugin_may_report_extra() {
+    let mut s = Session::new();
+    let (_r2, _) = master_and_worker(&mut s, "ok");
+    assert_eq!(
+        starts(&s),
+        vec![json!({"instance": "r2", "env": {"HC_TERMINAL_ID": "t1"}})]
+    );
+    assert_eq!(
+        s.json(&["agent", "ls", "--json"])[1]["extra"],
+        json!({"tool": "echo", "from": "fake"})
+    );
+    s.as_terminal(None);
+    s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    assert_eq!(starts(&s)[1]["env"], json!({}), "操作者没有运行时变量");
 }
 
 #[test]
@@ -192,6 +231,82 @@ fn stopping_an_agent_tells_the_plugin() {
         "gone",
         "不在的不能再停"
     );
+}
+
+#[test]
+fn a_launch_in_progress_can_be_abandoned_by_stopping() {
+    let mut s = Session::new();
+    s.set_env("FAKE_PLUGIN_SLOW_MS", "800");
+    let (_r2, _) = master_and_worker(&mut s, "slow-start");
+    let (created, stopped) = std::thread::scope(|scope| {
+        let creating =
+            scope.spawn(|| s.bus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
+        wait_until("r3 拉起中", || {
+            s.json(&["agent", "ls", "--json"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "r3" && a["state"] == "starting")
+        });
+        let stopped = s.json(&["agent", "stop", "r3"]);
+        (creating.join().unwrap(), stopped)
+    });
+    assert_eq!(
+        (
+            stopped["state"].as_str().unwrap(),
+            stopped["gone_reason"].as_str().unwrap()
+        ),
+        ("gone", "拉起中断，手动停止")
+    );
+    // 两种次序都对：拉起先回来，create 成功；停先落地，create 报 gone。
+    if !created.status.success() {
+        assert_eq!(parse_error(&created.stderr)["kind"], "gone");
+    }
+    let r3 = &s.json(&["agent", "ls", "--json"])[2];
+    assert_eq!(
+        (
+            r3["state"].as_str().unwrap(),
+            r3["gone_reason"].as_str().unwrap()
+        ),
+        ("gone", "拉起中断，手动停止")
+    );
+    assert!(s.read("stopped").contains("r3"));
+}
+
+#[test]
+fn a_launch_abandoned_before_its_start_replies_reports_gone() {
+    let mut s = Session::new();
+    s.set_env("FAKE_PLUGIN_LATE_START", "1");
+    s.set_env("FAKE_PLUGIN_SLOW_MS", "800");
+    let (_r2, _) = master_and_worker(&mut s, "slow-start-late");
+    let created = std::thread::scope(|scope| {
+        let creating =
+            scope.spawn(|| s.bus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
+        wait_until("r3 拉起中", || {
+            s.json(&["agent", "ls", "--json"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "r3" && a["state"] == "starting")
+        });
+        let stopped = s.json(&["agent", "stop", "r3"]);
+        let created = creating.join().unwrap();
+        (created, stopped)
+    });
+    let (created, stopped) = created;
+    // 停先落地：这一次 create 是确定性地报 gone——「拉起回来不再复活」的核心分支被真实执行。
+    assert_eq!(created.status.code(), Some(9));
+    assert_eq!(parse_error(&created.stderr)["kind"], "gone");
+    assert_eq!(
+        (
+            stopped["state"].as_str().unwrap(),
+            stopped["gone_reason"].as_str().unwrap()
+        ),
+        ("gone", "拉起中断，手动停止")
+    );
+    let r3 = &s.json(&["agent", "ls", "--json"])[2];
+    assert_eq!(r3["state"], "gone");
+    assert!(s.read("stopped").contains("r3"));
 }
 
 #[test]
@@ -1068,6 +1183,30 @@ fn a_launch_cut_off_by_a_crash_is_resolved_by_probing() {
         "重启后按实例编号找到了它"
     );
     assert_eq!(s.json(&["agent", "ls", "--json"])[1]["runtime_id"], "t2");
+}
+
+#[test]
+fn a_launch_stuck_under_an_unavailable_plugin_is_closed_out() {
+    let mut s = Session::new();
+    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.set_env("BUS_RESTART_MS", "100");
+    s.config("crash-and-stay-down");
+    std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
+    s.as_terminal(Some("t1"));
+    assert_eq!(
+        s.err(&["agent", "create", "echo", "--cwd", "/repo"]).1["kind"],
+        "unavailable"
+    );
+    assert_eq!(s.json(&["agent", "ls", "--json"])[1]["state"], "starting");
+    wait_until("插件不可用之后拉起中的记录收口", || {
+        s.json(&["agent", "ls", "--json"])[1]["state"] == "gone"
+    });
+    let a = s.json(&["agent", "ls", "--json"]);
+    assert_eq!(a[1]["gone_reason"], "插件不可用，拉起没有完成");
+    assert_eq!(
+        s.json(&["server", "status"])["plugins"][0]["state"],
+        "unavailable"
+    );
 }
 
 #[test]

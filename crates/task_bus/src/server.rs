@@ -77,6 +77,7 @@ async fn run(paths: Paths) -> io::Result<()> {
     };
     // 宿主收到的插件通知由这个后台任务接走：Gone 记实例没了（名下的任务
     // 转丢失）；Exited 按退避把插件重新拉起、握手登记之后再对一遍账；
+    // Unavailable 说明这次拉起没成，对一遍账把它名下拉起中的记录收口；
     // Register 记一笔，种类的事实来源是宿主手里的连接，不建第二份缓存。
     // 它先于稳定等待跑起来：插件要在等待里完成重启，稳定才算数。
     let consumer = Arc::clone(&core);
@@ -102,6 +103,18 @@ async fn run(paths: Paths) -> io::Result<()> {
                     tokio::spawn(async move {
                         if let Err(error) = core.on_exited(&plugin).await {
                             tracing::warn!(plugin = %plugin, error = %error, "插件重启没走完");
+                        }
+                    });
+                }
+                Incoming::Unavailable { plugin } => {
+                    let core = Arc::clone(&consumer);
+                    tokio::spawn(async move {
+                        if let Err(error) = core.on_unavailable(&plugin).await {
+                            tracing::warn!(
+                                plugin = %plugin,
+                                error = %error,
+                                "插件不可用之后对账没有走完"
+                            );
                         }
                     });
                 }

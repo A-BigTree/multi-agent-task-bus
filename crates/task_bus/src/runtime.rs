@@ -195,6 +195,8 @@ impl Core {
 
     /// 建 Agent（设计第 8 节）：解析种类，先记一笔 `starting` 再拉起，
     /// 回来记运行时 ID、转 `idle`；拉不起来就把同一条记成 `gone`，错误原样回。
+    /// 回来时记录已经不是 `starting`（等的这几秒里被停掉了）就只回
+    /// `gone`、不动账，拉起回来不再复活。
     pub async fn agent_create(
         &self,
         by: Caller,
@@ -208,7 +210,7 @@ impl Core {
         let (plugin, kind) = self.resolve_kind(preferred.as_deref(), &p.kind)?;
         // 建它的时候创建者手里拿着的任务。
         let under_task_id = by.0.and_then(|id| rules::held_task(&s, id)).map(|t| t.id);
-        let mut agent = self
+        let agent = self
             .store
             .insert_agent(&AgentDraft {
                 runtime: plugin.clone(),
@@ -226,7 +228,8 @@ impl Core {
             kind: kind.name.clone(),
             name: agent.name.clone(),
             cwd: p.cwd.clone(),
-            env: BTreeMap::new(),
+            // 调用方随请求带来的运行时变量，原样交给插件，要用哪个它自己挑。
+            env: p.caller.caller.clone(),
         })
         .map_err(|error| Error::Io(format!("start 的参数编不出来：{error}")))?;
         match self.plugins.call(&plugin, "start", params).await {
@@ -239,10 +242,32 @@ impl Core {
                         hint: String::new(),
                     }
                 })?;
-                agent.runtime_id = Some(ok.runtime_id);
-                agent.state = AgentState::Idle;
-                agent.update_time = now_ms();
-                self.store.apply(&[Change::Agent(agent.clone())]).await?;
+                // 写锁里重读快照再落账：等的这几秒里这条记录可能已经被停掉
+                // 了（不再是 starting）——只回 gone、不动账，拉起回来不再复活。
+                let _write = self.write_lock.lock().await;
+                let s = self.store.snapshot().await?;
+                let gone = || {
+                    conflict(
+                        "gone",
+                        format!("{} 拉起中途被停掉了", agent_addr(agent.id)),
+                        "",
+                    )
+                };
+                let latest = s.agents.get(&agent.id).ok_or_else(gone)?;
+                if latest.state != AgentState::Starting {
+                    return Err(gone());
+                }
+                let mut fresh = latest.clone();
+                fresh.extra_info = if ok.extra.is_null() {
+                    None
+                } else {
+                    Some(ok.extra.clone())
+                };
+                fresh.runtime_id = Some(ok.runtime_id);
+                fresh.state = AgentState::Idle;
+                fresh.update_time = now_ms();
+                self.store.apply(&[Change::Agent(fresh.clone())]).await?;
+                Ok(crate::view::agent(&fresh, &s))
             }
             Err(error) => {
                 // 插件明确回绝的（起不来之类）：这条记录标 gone，错误原样回。
@@ -251,15 +276,24 @@ impl Core {
                 if matches!(error, Error::Unavailable(_)) {
                     return Err(error);
                 }
-                agent.state = AgentState::Gone;
-                agent.gone_reason = Some(error.to_string());
-                agent.update_time = now_ms();
-                self.store.apply(&[Change::Agent(agent.clone())]).await?;
-                return Err(error);
+                // 写锁里重读快照：停掉它的人可能已经先把它标成 gone，
+                // 那就不再动账（拉起回来不再复活）；还停在拉起中才标。
+                let _write = self.write_lock.lock().await;
+                let s = self.store.snapshot().await?;
+                if let Some(latest) = s
+                    .agents
+                    .get(&agent.id)
+                    .filter(|a| a.state == AgentState::Starting)
+                {
+                    let mut fresh = latest.clone();
+                    fresh.state = AgentState::Gone;
+                    fresh.gone_reason = Some(error.to_string());
+                    fresh.update_time = now_ms();
+                    self.store.apply(&[Change::Agent(fresh)]).await?;
+                }
+                Err(error)
             }
         }
-        let s = self.store.snapshot().await?;
-        Ok(crate::view::agent(&agent, &s))
     }
 
     /// 范围里的 Agent（设计第 6 节）；操作者看整本账。
@@ -292,6 +326,12 @@ impl Core {
     /// （[`flow::instance_gone`]）：它标成 `gone`，它名下的进行中、阻塞和
     /// 排队任务全部转 `lost`，它创建的任务和 Agent 原样留着，不做级联
     /// （设计第 6 节）。插件那边的错误原样回，账不动。
+    ///
+    /// 拉起中的也能停：原因按调用插件之前看到的状态定，`starting` 记
+    /// 「拉起中断，手动停止」，其余记「手动停止」。插件回来之后在写锁里
+    /// 重读快照再落账——等的这几秒里拉起可能已经回来（记录转了 `idle`），
+    /// 照停不误。拉起中而插件不就绪时停不了，回 `Unavailable`：稍后再试，
+    /// 或者重启之后让对账把它对上或标成不在。
     pub async fn agent_stop(&self, by: Caller, id: Id) -> Result<AgentView, Error> {
         let s = self.store.snapshot().await?;
         let agent = s
@@ -309,13 +349,33 @@ impl Core {
         if !can_stop(&s, &by, &agent) {
             return Err(Error::NotFound(agent_addr(id)));
         }
+        // 原因按调用插件之前看到的状态定：拉起中的停掉是「拉起中断」。
+        let reason = if agent.state == AgentState::Starting {
+            "拉起中断，手动停止"
+        } else {
+            "手动停止"
+        };
+        // 拉起中的实例多半还没到插件手里：插件不就绪时停不了，报错不落账。
+        if agent.state == AgentState::Starting
+            && self.plugins.state(&agent.runtime) != PluginState::Ready
+        {
+            return Err(Error::Unavailable(format!(
+                "{} 还在拉起中，插件 {} 现在不可用，停不了；稍后再试，或者 `bus server stop` 之后重启，对账会把它对上或标成不在",
+                agent_addr(id),
+                agent.runtime
+            )));
+        }
         let params = serde_json::to_value(StopParams {
             instance: agent_addr(id),
             runtime_id: agent.runtime_id.clone().unwrap_or_default(),
         })
         .map_err(|error| Error::Io(format!("stop 的参数编不出来：{error}")))?;
         self.plugins.call(&agent.runtime, "stop", params).await?;
-        let changes = flow::instance_gone(&s, id, "手动停止", now_ms());
+        // 插件回来了在写锁里对着新快照记账，免得盖掉等它这几秒里别处
+        // 落下的账（拉起回来、对账、gone 通知都可能动过这条记录）。
+        let _write = self.write_lock.lock().await;
+        let s = self.store.snapshot().await?;
+        let changes = flow::instance_gone(&s, id, reason, now_ms());
         self.store.apply(&changes).await?;
         let s = self.store.snapshot().await?;
         let agent = s
@@ -910,15 +970,24 @@ impl Core {
         Ok(())
     }
 
+    /// 插件这次拉起没成、标成了不可用（宿主的 [`Incoming::Unavailable`]
+    /// 触发）：记一笔日志，然后把账对回现实——它名下拉起中的记录会在
+    /// 对账时收口（[`Core::reconcile`]）。
+    pub async fn on_unavailable(&self, plugin: &str) -> Result<(), Error> {
+        tracing::info!(plugin = %plugin, "插件不可用，对一遍账");
+        self.reconcile().await
+    }
+
     /// 对账（设计第 10.4 节「对外动作之前先记账」的逆操作——把账对回现实）。
-    /// 常驻进程启动时和每个插件重启之后调。
+    /// 常驻进程启动时、每个插件重启之后和插件标成不可用时调。
     ///
     /// 对每个就绪的插件，把它名下没标 gone 的实例（含没有运行时 ID 的
     /// 拉起中）一次性交给 `probe`；回来说不在的走 [`flow::instance_gone`]
     /// （原因「实例不在了」），还在而账上缺运行时 ID 的补上、停在拉起中的
     /// 转空闲。配置里已经没有的插件，名下实例一律标 gone（原因「插件已
-    /// 移除」）。最后给每个活实例跑一遍 [`Core::pump`]，把没送到的话补上。
-    /// probe 只读不记账，回来统一在写锁里落账。
+    /// 移除」）；插件不可用的，它名下拉起中的记录标 gone（原因「插件不可
+    /// 用，拉起没有完成」）。最后给每个活实例跑一遍 [`Core::pump`]，把
+    /// 没送到的话补上。probe 只读不记账，回来统一在写锁里落账。
     pub async fn reconcile(&self) -> Result<(), Error> {
         let s = self.store.snapshot().await?;
         let mut probed: Vec<(String, ProbeOk)> = Vec::new();
@@ -966,6 +1035,21 @@ impl Core {
                 a.state != AgentState::Gone && !self.config.plugin.contains_key(&a.runtime)
             }) {
                 changes.extend(flow::instance_gone(&s, a.id, "插件已移除", now));
+            }
+            // 不可用的插件：它名下拉起中的记录收口——拉起没有完成，标 gone；
+            // 实例若其实起来了，标 gone 后进不了 probe 名单，本程序内不会
+            // 重新认领——用户按 `hc ls --all --label task-bus=<编号>` 手动
+            // 核对和清理（见 SKILL.md）。
+            for a in s.agents.values().filter(|a| {
+                a.state == AgentState::Starting
+                    && self.plugins.state(&a.runtime) == PluginState::Unavailable
+            }) {
+                changes.extend(flow::instance_gone(
+                    &s,
+                    a.id,
+                    "插件不可用，拉起没有完成",
+                    now,
+                ));
             }
             for (plugin, ok) in &probed {
                 for instance in &ok.gone {

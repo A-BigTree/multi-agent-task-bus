@@ -26,13 +26,18 @@ pub struct BusConfig {
 pub struct PluginConfig {
     /// 拉起命令，可带参数。
     pub command: Vec<String>,
+    /// 总线在握手之前就要认的 ID 环境变量；是总线自己读的，不交给插件。
+    /// 还没握手的插件认人时用它顶上，握过手以插件 `hello` 报的为准。
+    #[serde(default)]
+    pub detect: Option<String>,
     /// 其余键原样留给插件。
     #[serde(flatten)]
     pub rest: BTreeMap<String, toml::Value>,
 }
 
 impl PluginConfig {
-    /// 交给插件的设置：`rest` 转成 JSON；`command` 是总线自己读的，不在这里。
+    /// 交给插件的设置：`rest` 转成 JSON；`command` 和 `detect` 是总线自己
+    /// 读的，不在这里。
     pub fn settings_json(&self) -> Value {
         Value::Object(
             self.rest
@@ -111,6 +116,8 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -170,5 +177,15 @@ command = ["mf"]
     fn a_plugin_without_a_command_is_a_config_error() {
         let e = Config::load_text("[plugin.fake]\nhc = \"hc\"\n").unwrap_err();
         assert!(matches!(e, Error::InvalidParams(_)));
+    }
+
+    #[test]
+    fn detect_is_read_by_the_bus_and_not_handed_to_the_plugin() {
+        let c = Config::load_text(
+            "[plugin.fake]\ncommand = [\"x\"]\ndetect = \"HC_TERMINAL_ID\"\nkeep = 1\n",
+        )
+        .unwrap();
+        assert_eq!(c.plugin["fake"].detect.as_deref(), Some("HC_TERMINAL_ID"));
+        assert_eq!(c.plugin["fake"].settings_json(), json!({"keep": 1}));
     }
 }

@@ -73,6 +73,8 @@ pub enum Incoming {
     },
     /// 插件进程退出了。
     Exited { plugin: String },
+    /// 插件这次拉起没成，标成了不可用，这次启动不再重试。
+    Unavailable { plugin: String },
 }
 
 /// 插件调不上的时候统一给的错误。
@@ -178,6 +180,19 @@ impl ConnHandle {
 
     /// 发一条请求，等带着它自己 `id` 的回复。连接断了或者超时都算不可用。
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.call_with_timeout(method, params, call_timeout()).await
+    }
+
+    /// 同上，超时由调用方给：握手用它拿自己的 10 秒预算，不吃
+    /// `BUS_PLUGIN_TIMEOUT_MS`——那个旋钮管的是业务调用（start、deliver
+    /// 这些），握手是拉起的基础步骤，旋钮调得再小也不该让插件连握手都
+    /// 完不成（设计：握手以 10 秒为限）。
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
         let (waiter, receiver) = oneshot::channel();
         let (id, line) = {
             let mut table = self.shared.table.lock().expect("调用表的锁没被毒");
@@ -200,7 +215,7 @@ impl ConnHandle {
             table.waiting.remove(&id);
             return Err(unavailable(&self.plugin, "连接已经关了，调用发不出去"));
         }
-        match tokio::time::timeout(call_timeout(), receiver).await {
+        match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => reply,
             // 挂在表上的位置随连接一起没了，回复不会再有。
             Ok(Err(_)) => Err(unavailable(&self.plugin, "连接断了，调用没有回音")),
@@ -440,14 +455,41 @@ impl Host {
     ///
     /// 不止就绪的：插件挂了，它声明过的变量也算数——调用方环境里带着它
     /// 声明的变量就得报错，不能把调用方当成操作者（设计第 5.2 节）。
+    /// 还没握手的插件，配置里声明过的 `detect` 顶上；握过手的以 `hello`
+    /// 报的为准。
     pub fn identity_vars(&self) -> Vec<(String, Detect)> {
-        self.inner
+        let declared: Vec<(String, Option<Detect>)> = self
+            .inner
             .plugins
             .lock()
             .expect("插件表的锁没被毒")
             .iter()
-            .filter_map(|(name, entry)| entry.detect.clone().map(|detect| (name.clone(), detect)))
-            .collect()
+            .map(|(name, entry)| (name.clone(), entry.detect.clone()))
+            .collect();
+        let mut vars = Vec::new();
+        for (name, detect) in declared {
+            match detect {
+                Some(detect) => vars.push((name, detect)),
+                None => {
+                    // 配置里声明过的，握手之前也算数；没声明就没有。
+                    if let Some(id_env) = self
+                        .inner
+                        .launches
+                        .get(&name)
+                        .and_then(|c| c.detect.clone())
+                    {
+                        vars.push((
+                            name,
+                            Detect {
+                                id_env,
+                                env: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        vars
     }
 
     /// 插件现在的处境；不认识的插件算不可用。
@@ -563,7 +605,7 @@ impl Launch {
         })
         .map_err(|error| format!("hello 编不出来：{error}"))?;
         let reply = conn
-            .call("hello", params)
+            .call_with_timeout("hello", params, HANDSHAKE_TIMEOUT)
             .await
             .map_err(|error| error.to_string())?;
         let hello: HelloOk = serde_json::from_value(reply)
@@ -646,15 +688,27 @@ impl Launch {
         Ok(conn)
     }
 
-    /// 握手出岔子：标成 unavailable，这次启动不再重试。
+    /// 握手出岔子：标成 unavailable，这次启动不再重试。真把条目从
+    /// `starting` 改成 `unavailable` 才发 [`Incoming::Unavailable`]——
+    /// 条目已经不在 starting（进程退出先把它标成了 down 之类）就不发，
+    /// 别让对账多跑冤枉路。
     fn give_up(&self, why: &str) {
         tracing::warn!(plugin = %self.name, why = %why, "插件用不了，标成 unavailable");
-        let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
-        if let Some(entry) = plugins.get_mut(&self.name)
-            && entry.state == PluginState::Starting
+        let mut transferred = false;
         {
-            entry.state = PluginState::Unavailable;
-            entry.conn = None;
+            let mut plugins = self.inner.plugins.lock().expect("插件表的锁没被毒");
+            if let Some(entry) = plugins.get_mut(&self.name)
+                && entry.state == PluginState::Starting
+            {
+                entry.state = PluginState::Unavailable;
+                entry.conn = None;
+                transferred = true;
+            }
+        }
+        if transferred {
+            let _ = self.incoming.send(Incoming::Unavailable {
+                plugin: self.name.clone(),
+            });
         }
     }
 }

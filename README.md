@@ -2,7 +2,7 @@
 
 A task bus for multi-agent systems: the todo list is the only goal, agents never see each other, and every runtime plugs in.
 
-以需求任务为中心、把多个 Agent 的协作串起来的任务总线，用 Rust 实现。命令暂称 `bus`。
+以需求任务为中心、把多个 Agent 的协作串起来的任务总线，用 Rust 实现，命令行叫 `bus`。
 
 ## 定位
 
@@ -29,7 +29,7 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 使用
 
-构建：`cargo build --release`，产物是 `target/release/bus`。
+构建：`cargo build --release`，产物是 `target/release/bus` 和 `target/release/bus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`bus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/bus-plugin-herdr/`，脚本最后会打印现成的配置段。
 
 配置在根目录的 `config/config.toml`，根目录缺省是 `~/.task-bus`，也可以用环境变量 `TASK_BUS_HOME` 指到别处。最小的一份，以 herdr-core 运行时为例：
 
@@ -38,10 +38,32 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 wait_timeout = 180              # bus wait 一次最多等多久（秒），缺省 180
 
 [plugin.herdr-core]
-command = ["bus-plugin-herdr"]  # 插件的拉起命令，不在 PATH 上就写绝对路径
+command = ["/absolute/path/to/bus-plugin-herdr"]  # 插件的拉起命令；装到 PATH 上可只写名字
+detect = "HC_TERMINAL_ID"       # 总线靠这个变量认调用方是谁（见下）
+hc = "hc"                       # herdr 运行时的命令行入口，缺省就是 hc
+ready_timeout = 30              # 拉起之后等 Agent 就绪的秒数，缺省 30
+
+[plugin.herdr-core.agent.worker]
+summary = "干活的执行 Agent"
+command = ["mf", "-m", "glm-5.4"]   # 拉起这种 Agent 的命令
+
+[plugin.herdr-core.params]
+start = ["--no-notify"]         # 透传给运行时的额外参数：拉起终端时不发通知
 ```
 
-总线只读 `command`，这段里其余的键在握手时原样交给插件；herdr-core 插件的完整配置（`hc` 的位置、Agent 种类、各功能的参数）见[技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)第 13 节。没有配置文件就是没有插件；第一条 `bus` 命令会顺手把常驻进程拉起来。
+`agent.<种类>` 可以配多段，`bus agent create <种类>` 按名字取用。总线自己只读 `command` 和 `detect`，这段里其余的键在握手时原样交给插件。`detect` 是给总线看的：它在插件握手之前就知道该看调用方环境里的哪个变量来认人——插件还没起来时，带着这个变量的调用方会收到报错，而不会被当成操作者。herdr 拉起的终端挂在「第一次启动总线的那个终端」之下（Herdr Desktop 中显示在它的子项），之后换了终端派活也不跟着换；想换身份，先 `bus server stop`，再从新的终端里运行一次 `bus`。`params.start = ["--no-notify"]` 关掉拉起时的通知提示。herdr-core 插件的完整配置（`hc` 的位置、Agent 种类、各功能的参数）见[技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)第 13 节。没有配置文件就是没有插件；第一条 `bus` 命令会顺手把常驻进程拉起来。
+
+### 常驻进程
+
+每条 `bus <命令>` 都是一次性的短进程，它连到同根目录的**常驻进程**（Unix socket，`~/.task-bus/run/bus.sock`）干活：常驻进程持有账本和插件连接，第一次使用时自动拉起，之后一直活着。同一个根目录同时只有一个常驻进程（锁文件保证）。
+
+| 命令 | 作用 |
+|---|---|
+| `bus server status` | 看常驻进程的 pid、已运行时长和各插件的状态（`starting`/`ready`/`down`/`unavailable`）。没在跑会顺手拉起再报 |
+| `bus server stop` | 让常驻进程回完当前请求后优雅退出；没在跑也返回成功。**不停 Agent 实例**——hc 终端照常活着 |
+| `bus serve` | 常驻进程本体（隐藏命令，自动拉起内部用的；想前台看日志可以手动跑） |
+
+`stop` 之后再跑任何 `bus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。日志在 `~/.task-bus/logs/`：常驻进程写 `bus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
 
 主控的流程。主控在自己所在运行时的终端里调 `bus`，总线检测出运行时，把它登记成 `r1`（下面的输出是真实格式）：
 
@@ -79,4 +101,4 @@ j1 完成：写接口
 
 ## 状态
 
-核心已实现：技术设计第 1 节的六步主线有端到端测试盖着。herdr-core 插件见第二份计划。讨论的结论见 [需求讨论纪要](docs/discussions/2026-12-10-task-bus-discussion.md)，技术设计见 [技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)。
+核心与 herdr-core 插件均已实现：技术设计第 1 节的六步主线有端到端测试盖着；herdr-core 插件有假 `hc` 的插件测试和端到端测试，真实 `hc` 的集成测试在装了 `hc` 且本机 core 在跑时也会跑，插件协议做过纸面检验（见[插件协议](docs/references/plugin-protocol.md)）。真实 Agent 的冒烟测试标了 `#[ignore]`——它花钱，跑之前须经人同意。讨论的结论见 [需求讨论纪要](docs/discussions/2026-12-10-task-bus-discussion.md)，技术设计见 [技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)。

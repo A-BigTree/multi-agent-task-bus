@@ -132,10 +132,13 @@ pub struct StartParams {
     pub env: BTreeMap<String, String>,
 }
 
-/// `start` 的回答。
+/// `start` 的回答。`extra` 是插件自己定义的扩展信息，总线不解读，
+/// 不是 `null` 就原样记进 Agent 记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartOk {
     pub runtime_id: String,
+    #[serde(default)]
+    pub extra: Value,
 }
 
 /// `deliver` 的参数。

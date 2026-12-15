@@ -29,7 +29,7 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 使用
 
-构建：`cargo build --release`，产物是 `target/release/bus` 和 `target/release/bus-plugin-herdr`。
+构建：`cargo build --release`，产物是 `target/release/bus` 和 `target/release/bus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`，二进制装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH。
 
 配置在根目录的 `config/config.toml`，根目录缺省是 `~/.task-bus`，也可以用环境变量 `TASK_BUS_HOME` 指到别处。最小的一份，以 herdr-core 运行时为例：
 

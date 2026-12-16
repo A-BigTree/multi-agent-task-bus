@@ -218,8 +218,9 @@ pub struct Task {
     pub silent_timeout: Option<i64>,
     /// 结果通知最近一次送进运行时的时间。
     pub result_notified_time: Option<i64>,
-    /// 静默提醒最近一次送出去的时间。
-    pub silent_notified_time: Option<i64>,
+    /// 静默到期最近一次处理的时间：探到实例还在就记检查，探不出死活就
+    /// 记提醒。每一期只处理一次。
+    pub silent_checked_time: Option<i64>,
     /// 调度模式下，已通知给调度 Agent 的附注里最晚一条的时间。
     pub notes_notified_time: Option<i64>,
 }

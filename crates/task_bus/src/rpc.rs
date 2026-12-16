@@ -90,6 +90,7 @@ impl RpcError {
             | "held"
             | "gone"
             | "not_open"
+            | "prereqs_pending"
             | "ambiguous_runtime"
             | "not_claimable" => 9,
             _ => 1,
@@ -233,6 +234,7 @@ mod tests {
             ("state_conflict", 9),
             ("children_pending", 9),
             ("held", 9),
+            ("prereqs_pending", 9),
             ("internal", 1),
             ("other", 1),
         ] {

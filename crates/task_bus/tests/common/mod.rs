@@ -52,6 +52,8 @@ impl Session {
         env.insert("HOME".into(), home.display().to_string());
         env.insert("TASK_BUS_HOME".into(), home.display().to_string());
         env.insert("FAKE_PLUGIN_DIR".into(), fake.display().to_string());
+        // 通知循环的间隔调小：静默提醒按时间到，缺省 10 秒的节拍测试等不起。
+        env.insert("TBUS_NOTIFY_TICK_MS".into(), "100".into());
         Session { root, env }
     }
 
@@ -384,4 +386,50 @@ pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
         sleep(Duration::from_millis(100));
     }
     panic!("等不到：{what}");
+}
+
+/// 把一条任务的上报时间往前挪 `minutes` 分钟：直接改账本的事件，
+/// 模拟「很久没有上报」。静默只能靠等，测试等不起，只好造数据。
+pub fn backdate_reports(s: &Session, task: &str, minutes: i64) {
+    let id = task_bus::model::parse_task_addr(task).expect("任务地址");
+    let at = task_bus::model::now_ms() - minutes * 60_000;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("建运行时");
+    rt.block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", s.paths().db.display()))
+            .await
+            .expect("连账本");
+        let done = sqlx::query("UPDATE task_events SET create_time = ?1 WHERE task_id = ?2")
+            .bind(at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("改上报时间");
+        assert!(done.rows_affected() > 0, "要在账本里改到 {task} 的事件");
+        pool.close().await;
+    });
+}
+
+/// 读一条任务的 `silent_checked_time`：静默到期这一期处理过没有。
+pub fn silent_checked_at(s: &Session, task: &str) -> Option<i64> {
+    let id = task_bus::model::parse_task_addr(task).expect("任务地址");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("建运行时");
+    rt.block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", s.paths().db.display()))
+            .await
+            .expect("连账本");
+        let row: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT silent_checked_time FROM tasks WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .expect("读检查时间");
+        pool.close().await;
+        row.expect("任务在账上")
+    })
 }

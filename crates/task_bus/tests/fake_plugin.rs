@@ -29,6 +29,7 @@
 //!   排队的 `stop` 会先被处理并应答，`start` 的应答晚到（停先落地的次序）。
 //! - `noisy`：和 `ok` 一样，另外 `start` 回两次、再报一条实例编号 `r999`
 //!   的 `gone`；收到 `deliver` 时对真正的实例发两条一样的 `gone`。
+//! - `bad-probe`：和 `ok` 一样，但 `probe` 一律回错——总线分不清实例死活。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -61,7 +62,8 @@ fn main() {
         | "hang-deliver"
         | "noisy"
         | "slow-start"
-        | "slow-start-late" => {
+        | "slow-start-late"
+        | "bad-probe" => {
             if mode == "gone-on-file" {
                 std::thread::spawn(watch_gone);
             }
@@ -72,7 +74,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、crash-and-stay-down、hang-start、hang-deliver、die-before-hello、noisy、slow-start、slow-start-late"
+                "fake_plugin：不认识的模式 {other}，这一版只支持 ok、bad-version、bad-version-exit、fail-start、blocked、swallow、gone-on-file、crash-once、crash-after-start、crash-and-stay-down、hang-start、hang-deliver、die-before-hello、noisy、slow-start、slow-start-late、bad-probe"
             );
             std::process::exit(2);
         }
@@ -266,7 +268,17 @@ fn handle(mode: &str, method: &str, params: &Value) -> Result<Value, Value> {
             stop(params);
             Ok(json!({}))
         }
-        "probe" => Ok(probe(params)),
+        "probe" => {
+            // bad-probe：探活一律失败，总线分不清实例死活，只好惊动上级。
+            if mode == "bad-probe" {
+                return Err(json!({
+                    "kind": "probe_failed",
+                    "message": "探不了",
+                    "hint": "",
+                }));
+            }
+            Ok(probe(params))
+        }
         other => Ok(json!({"unknown_method": other})),
     }
 }

@@ -222,7 +222,7 @@ impl Store {
             "SELECT id, title, summary, description, parent_id, after_ids, owner_id, \
              assignee_id, state, attempt, delivered_time, delivery_error, result, create_time, \
              update_time, ended_time, collected_time, type, silent_timeout, result_notified_time, \
-             silent_notified_time, notes_notified_time FROM tasks ORDER BY id",
+             silent_checked_time, notes_notified_time FROM tasks ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -274,7 +274,7 @@ impl Store {
              RETURNING id, title, summary, description, parent_id, after_ids, owner_id, \
              assignee_id, state, attempt, delivered_time, delivery_error, result, create_time, \
              update_time, ended_time, collected_time, type, silent_timeout, result_notified_time, \
-             silent_notified_time, notes_notified_time",
+             silent_checked_time, notes_notified_time",
         )
         .bind(&draft.title)
         .bind(&draft.summary)
@@ -337,7 +337,7 @@ impl Store {
                          state = ?8, attempt = ?9, delivered_time = ?10, delivery_error = ?11, \
                          result = ?12, update_time = ?13, ended_time = ?14, collected_time = ?15, \
                          type = ?16, silent_timeout = ?17, result_notified_time = ?18, \
-                         silent_notified_time = ?19, notes_notified_time = ?20 WHERE id = ?21",
+                         silent_checked_time = ?19, notes_notified_time = ?20 WHERE id = ?21",
                     )
                     .bind(&row.title)
                     .bind(&row.summary)
@@ -357,7 +357,7 @@ impl Store {
                     .bind(row.task_type)
                     .bind(row.silent_timeout)
                     .bind(row.result_notified_time)
-                    .bind(row.silent_notified_time)
+                    .bind(row.silent_checked_time)
                     .bind(row.notes_notified_time)
                     .bind(row.id)
                     .execute(&mut *tx)
@@ -511,7 +511,7 @@ mod tests {
                 "type",
                 "silent_timeout",
                 "result_notified_time",
-                "silent_notified_time",
+                "silent_checked_time",
                 "notes_notified_time"
             ]
             .map(String::from)
@@ -601,7 +601,7 @@ mod tests {
             (
                 fresh.silent_timeout,
                 fresh.result_notified_time,
-                fresh.silent_notified_time,
+                fresh.silent_checked_time,
                 fresh.notes_notified_time
             ),
             (None, None, None, None)
@@ -610,7 +610,7 @@ mod tests {
         changed.task_type = TaskType::Req;
         changed.silent_timeout = Some(120);
         changed.result_notified_time = Some(7);
-        changed.silent_notified_time = Some(8);
+        changed.silent_checked_time = Some(8);
         changed.notes_notified_time = Some(9);
         store.apply(&[Change::Task(changed, None)]).await.unwrap();
         let back = &store.snapshot().await.unwrap().tasks[&j.id];
@@ -619,7 +619,7 @@ mod tests {
             (
                 back.silent_timeout,
                 back.result_notified_time,
-                back.silent_notified_time,
+                back.silent_checked_time,
                 back.notes_notified_time
             ),
             (Some(120), Some(7), Some(8), Some(9))

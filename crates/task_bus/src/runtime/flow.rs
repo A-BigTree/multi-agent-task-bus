@@ -42,21 +42,32 @@ pub fn check_len(what: &'static str, text: &str, max: usize) -> Result<(), Error
 /// 新任务的初始状态：前置全部完成就是 `ready`，否则停在 `waiting`。
 /// 前置里有 `failed`、`lost`、`cancelled` 的也算没完成，后继卡在 `waiting`（设计第 7 节「前置失败」）。
 pub fn initial_state(s: &Snapshot, after: &[Id]) -> TaskState {
-    let done = after
-        .iter()
-        .all(|id| s.tasks.get(id).is_some_and(|t| t.state == TaskState::Done));
-    if done {
+    if all_done(s, after) {
         TaskState::Ready
     } else {
         TaskState::Waiting
     }
 }
 
+/// 前置是不是全完了：`after_ids` 里每条都是 `done`。没有前置算齐。
+/// 派出去的排队任务也靠它决定能不能送（2026-12-15 补：等前置不挡送达）。
+pub fn prereqs_done(s: &Snapshot, t: &Task) -> bool {
+    all_done(s, &t.after_ids)
+}
+
+fn all_done(s: &Snapshot, after: &[Id]) -> bool {
+    after
+        .iter()
+        .all(|id| s.tasks.get(id).is_some_and(|t| t.state == TaskState::Done))
+}
+
 /// 派发：把 `task_id` 派给 Agent `to`。也是重派和改派。
 ///
 /// 只有经手人能派，目标得在派的人的范围里，而且活着、不是拉起中。
-/// 允许的起点是 `ready`、`failed`、`lost`、`cancelled`，以及没被持有、
-/// 前置齐了、还没结束的容器（设计第 7 节）。重派（中间三种）算新的一次尝试：
+/// 允许的起点是 `waiting`、`ready`、`failed`、`lost`、`cancelled`，以及没被持有、
+/// 前置齐了、还没结束的容器（设计第 7 节）。`waiting` 的起点是「提前派给
+/// 某人，只等前置」：派出去就记成 `queued`，前置齐了总线再送（2026-12-15 补）。
+/// 重派（中间三种）算新的一次尝试：
 /// `attempt` 加一，上一次的结果转存进事件的 `detail`，交付痕迹全部清空。
 pub fn dispatch(
     s: &Snapshot,
@@ -108,11 +119,12 @@ pub fn dispatch(
         && has_children(s, task_id)
         && !t.state.is_end()
         && initial_state(s, &t.after_ids) == TaskState::Ready;
-    if !redispatch && t.state != TaskState::Ready && !unheld_container {
+    if !redispatch && !matches!(t.state, TaskState::Ready | TaskState::Waiting) && !unheld_container
+    {
         return Err(conflict(
             "not_dispatchable",
             format!("{} 现在是{}，不能派", task_addr(task_id), t.state.label()),
-            "能派的是可派、失败、丢失、已取消，还有没被持有的容器",
+            "能派的是待前置、可派、失败、丢失、已取消，还有没被持有的容器",
         ));
     }
     let mut nt = t.clone();
@@ -126,7 +138,7 @@ pub fn dispatch(
         nt.delivered_time = None;
         nt.delivery_error = None;
         nt.result_notified_time = None;
-        nt.silent_notified_time = None;
+        nt.silent_checked_time = None;
         nt.notes_notified_time = None;
         format!(
             "重派给 {}（第 {} 次尝试），上一次的结果：{}",
@@ -151,13 +163,12 @@ pub fn dispatch(
     Ok(vec![Change::Task(nt, Some(event))])
 }
 
-/// 领取：拿派给这个 Agent 的、编号最小的排队中任务，转进行中。
+/// 领取：拿派给这个 Agent 的、编号最小的、前置齐了的排队任务，转进行中。
 /// 手上有活不影响（通知的节奏才受它管，见设计第 7 节）；没有就回 `None`。
 pub fn claim(s: &Snapshot, agent_id: Id, now: i64) -> Option<Vec<Change>> {
-    let t = s
-        .tasks
-        .values()
-        .find(|t| t.assignee_id == Some(agent_id) && t.state == TaskState::Queued)?;
+    let t = s.tasks.values().find(|t| {
+        t.assignee_id == Some(agent_id) && t.state == TaskState::Queued && prereqs_done(s, t)
+    })?;
     let mut nt = t.clone();
     nt.state = TaskState::Running;
     nt.update_time = now;
@@ -223,6 +234,14 @@ pub fn report(
             "not_open",
             format!("{} 已经结束，不能再申报", task_addr(task_id)),
             "要再做一遍就建新任务",
+        ));
+    }
+    // 提前派出去、还在等前置的排队任务不能开始干：开始干等于越过前置。
+    if t.state == TaskState::Queued && !prereqs_done(s, t) {
+        return Err(conflict(
+            "prereqs_pending",
+            format!("{} 的前置还没完成", task_addr(task_id)),
+            "等前置完成之后再报；总线会自己把任务送过来",
         ));
     }
     if to == TaskState::Done {
@@ -510,19 +529,15 @@ pub fn settle(s: &Snapshot, seeds: &[Id], now: i64) -> Vec<Change> {
 
 /// 下一条通知：实例手上没有进行中或阻塞的任务时，把派给它、编号最小的
 /// 排队中任务送出去；送过的不再送，送不过去的下一轮再试（总线自己重试）。
+/// 前置没齐的排队任务跳过，不挡后面的（2026-12-15 补：提前派出去的任务只等前置）。
 pub fn next_delivery(s: &Snapshot, agent_id: Id) -> Option<Id> {
     if rules::busy(s, agent_id) {
         return None;
     }
-    let head = s
-        .tasks
-        .values()
-        .find(|t| t.assignee_id == Some(agent_id) && t.state == TaskState::Queued)?; // BTreeMap：编号最小
-    if head.delivered_time.is_none() {
-        Some(head.id)
-    } else {
-        None
-    }
+    let head = s.tasks.values().find(|t| {
+        t.assignee_id == Some(agent_id) && t.state == TaskState::Queued && prereqs_done(s, t)
+    })?; // BTreeMap：编号最小
+    head.delivered_time.is_none().then_some(head.id)
 }
 
 /// 原始上级：从父任务往上找第一个被持有的任务的持有者，一路没人持有就是创建者；
@@ -730,7 +745,7 @@ pub(crate) fn task(
         task_type: TaskType::Task,
         silent_timeout: None,
         result_notified_time: None,
-        silent_notified_time: None,
+        silent_checked_time: None,
         notes_notified_time: None,
     }
 }
@@ -794,9 +809,9 @@ mod tests {
         );
         assert!(ev.detail.contains("上次的结果"), "上一次的结果转存进事件");
         for st in [
-            TaskState::Waiting,
             TaskState::Queued,
             TaskState::Running,
+            TaskState::Blocked,
             TaskState::Done,
         ] {
             s.tasks.insert(1, task(1, None, Some(1), None, st));
@@ -809,6 +824,67 @@ mod tests {
                 "{st:?}"
             );
         }
+    }
+
+    #[test]
+    fn dispatching_a_waiting_task_parks_it_until_its_prerequisites_are_done() {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(1, agent(1, AgentOrigin::Joined, None, None));
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), None));
+        s.tasks
+            .insert(1, task(1, None, Some(1), None, TaskState::Ready));
+        let mut j2 = task(2, None, Some(1), None, TaskState::Waiting);
+        j2.after_ids = vec![1];
+        s.tasks.insert(2, j2);
+        let changes = dispatch(&s, 2, 2, Caller(Some(1)), None, 10).unwrap();
+        let t = changes[0].task().unwrap();
+        assert_eq!(
+            (t.state, t.assignee_id, t.attempt),
+            (TaskState::Queued, Some(2), 1),
+            "派出去就记成排队中，前置齐了再送"
+        );
+        assert!(!prereqs_done(&s, t), "前置还没做完，这时不该送达");
+        s.tasks.insert(2, t.clone());
+        assert_eq!(next_delivery(&s, 2), None, "前置没齐不送");
+        s.tasks.get_mut(&1).unwrap().state = TaskState::Done;
+        assert_eq!(next_delivery(&s, 2), Some(2), "前置齐了就该送");
+    }
+
+    #[test]
+    fn a_queued_task_still_waiting_for_prerequisites_does_not_block_the_queue() {
+        let mut s = Snapshot::default();
+        s.tasks
+            .insert(1, task(1, None, Some(1), None, TaskState::Ready));
+        let mut j2 = task(2, None, Some(1), Some(2), TaskState::Queued);
+        j2.after_ids = vec![1];
+        s.tasks.insert(2, j2);
+        let mut j3 = task(3, None, Some(1), Some(2), TaskState::Queued);
+        j3.after_ids = Vec::new();
+        s.tasks.insert(3, j3);
+        assert_eq!(next_delivery(&s, 2), Some(3), "j2 等前置，不挡 j3");
+        assert_eq!(claim(&s, 2, 1).unwrap()[0].task().unwrap().id, 3);
+        s.tasks.get_mut(&3).unwrap().state = TaskState::Done;
+        s.tasks.get_mut(&1).unwrap().state = TaskState::Done;
+        assert_eq!(next_delivery(&s, 2), Some(2), "前置齐了轮到 j2");
+    }
+
+    #[test]
+    fn a_worker_cannot_start_a_task_whose_prerequisites_are_pending() {
+        let mut s = Snapshot::default();
+        s.tasks
+            .insert(1, task(1, None, Some(1), None, TaskState::Running));
+        let mut j2 = task(2, None, Some(1), Some(2), TaskState::Queued);
+        j2.after_ids = vec![1];
+        s.tasks.insert(2, j2);
+        let e = report(&s, 2, 2, TaskState::Running, None, None, 1)
+            .unwrap_err()
+            .rpc();
+        assert_eq!(e.kind, "prereqs_pending");
+        assert!(e.message.contains("前置"));
+        s.tasks.get_mut(&1).unwrap().state = TaskState::Done;
+        assert!(report(&s, 2, 2, TaskState::Running, None, None, 1).is_ok());
     }
 
     #[test]

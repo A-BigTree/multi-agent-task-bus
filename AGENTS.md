@@ -24,15 +24,15 @@
 1. **对外动作之前先记账**：先在账本提交意图（如 `starting`、`queued`），再调插件；回复到了才记结果。崩在中间由对账（`probe`）收拾，不靠猜。
 2. **决策与 IO 分离**：`runtime/rules.rs`（范围）与 `runtime/flow.rs`（流转）是纯函数——吃 `Snapshot`、吐 `Change` 列表；`runtime.rs` 的 `Core` 拿写锁串起「读快照 → 算变更 → 写回 → 对外动作」。
 3. **核心没有任何运行时知识**：认人、拉起、送达、生死全部经插件协议（stdio 上一行一条 JSON，握手带协议版本）。多一种运行时 = 多一个插件，核心不改。
-4. **错误有稳定 `kind`**：`usage` 2、`not_found` 3、`unavailable` 5、`invalid_params` 6、状态冲突类 9、其余 1；stderr 恒为 `{"error":{"kind","message","hint"}}`。新增错误种类先想调用方怎么按它分支。
+4. **错误有稳定 `kind`**：`usage` 2、`not_found` 3、`unavailable` 5、`invalid_params` 6、状态冲突类 9（`not_dispatchable`、`children_pending`、`prereqs_pending` 等）、其余 1；stderr 恒为 `{"error":{"kind","message","hint"}}`。新增错误种类先想调用方怎么按它分支。
 5. **范围规则**：任务派出去、有人领了，子树归领的人管；创建者只看得到那一条。范围外的任务和 Agent 一律回「不存在」。重派（`queued` 且 `attempt > 1`）在派发时即交子树，首派等领取。
 6. **只认申报**：完成/失败/阻塞以执行 Agent 的 `tbus task report` 为准；插件只兜底报「实例没了」（`gone`）。
-7. **通知由总线推送**：主控不轮询、不 `wait`（命令已删除）。总线只在三类事上通知上级——任务结束（上级 `task get` 是回执，`collected_time`）、长时间没有上报（按任务的 `silent_timeout`）、调度模式下执行方的附注；判定在 `notify.rs`，是纯函数，常驻进程里的通知循环负责送和重试。
+7. **通知由总线推送**：主控不轮询、不 `wait`（命令已删除）。总线只在三类事上通知上级——任务结束（上级 `task get` 是回执，`collected_time`）、静默到期**又探不出实例死活**（按任务的 `silent_timeout`；探到实例还在就只记一笔，不通知）、调度模式下执行方的附注；判定在 `notify.rs`，是纯函数，常驻进程里的通知循环负责探活、送和重试。
 
 ## 领域速查
 
 - 地址：任务 `j<十进制>`，Agent `r<十进制>`；运行时里的 ID 是插件给的（hc 是 `HC_TERMINAL_ID`，如 `t8q`）。
-- 任务状态：`waiting → ready → queued → running/blocked → done/failed/lost/cancelled`；容器父任务无持有者，状态从子任务推导。
+- 任务状态：`waiting → ready → queued → running/blocked → done/failed/lost/cancelled`；容器父任务无持有者，状态从子任务推导。`queued` 只表示「已经派给某人、还没送到」——派了但前置没齐也停在这里，送达条件是「前置全齐 + 实例不忙」，由总线自己推。
 - Agent 状态：`starting / idle / gone`；来源 `joined`（自己来登记）/ `created`（总线拉起）。
 - 插件协议七条消息：`hello`（握手，`detect` 声明认领变量）、`identify`、`start`、`deliver`、`stop`、`probe`（对账）、通知 `register`/`gone`。字段与示例以 `docs/references/plugin-protocol.md` 为准——改协议先改它，两条「文档示例必须可解析」的测试盯着核心与插件两侧。
 

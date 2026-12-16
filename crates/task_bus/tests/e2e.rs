@@ -3,6 +3,8 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::thread::sleep;
+use std::time::Duration;
 
 #[test]
 fn the_first_command_starts_the_daemon_and_stop_ends_it() {
@@ -1051,6 +1053,136 @@ fn a_task_becomes_ready_when_its_prerequisite_is_done() {
     s.json_as(Some("t2"), &["task", "next"]);
     s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
     assert_eq!(s.json(&["task", "get", "j2"])["state"], "ready");
+}
+
+#[test]
+fn a_task_dispatched_ahead_of_its_prerequisite_is_delivered_once_it_is_done() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    let j2 = s.json(&[
+        "task",
+        "add",
+        "二",
+        "--summary",
+        "s2",
+        "--after",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    assert_eq!(
+        (
+            j2["state"].as_str().unwrap(),
+            j2["assignee"].as_str().unwrap()
+        ),
+        ("queued", "r2"),
+        "派出去就记成排队中，只有送达等前置"
+    );
+    assert_eq!(j2["after"], json!(["j1"]));
+    sleep(Duration::from_millis(600));
+    assert_eq!(deliver_count(&s), 0, "前置没做完，不送");
+    s.json(&["task", "dispatch", "j1", "--to", &r2]);
+    wait_until("j1 送达", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
+    wait_until("前置齐了，j2 自动送来", || {
+        delivered_to(&s, "r2")
+            .iter()
+            .any(|d| d["text"].as_str().is_some_and(|t| t.contains("j2")))
+    });
+    assert_eq!(s.json(&["task", "get", "j2"])["delivered"], true);
+}
+
+#[test]
+fn a_worker_cannot_start_a_task_that_still_waits_for_its_prerequisite() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    s.json(&[
+        "task",
+        "add",
+        "二",
+        "--summary",
+        "s2",
+        "--after",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    let (code, error) = s.err_as(Some("t2"), &["task", "report", "j2", "running"]);
+    assert_eq!(
+        (code, error["kind"].as_str().unwrap()),
+        (9, "prereqs_pending"),
+        "提前派出去的任务不能越过前置开始干"
+    );
+    assert_eq!(s.json(&["task", "get", "j2"])["state"], "queued");
+}
+
+#[test]
+fn a_quiet_worker_whose_instance_is_still_alive_is_not_reported() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    backdate_reports(&s, "j1", 90);
+    sleep(Duration::from_millis(800));
+    assert!(
+        delivered_to(&s, "r1").is_empty(),
+        "探活说实例还在，就算 90 分钟没上报也不惊动上级"
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "running");
+}
+
+#[test]
+fn a_quiet_worker_whose_instance_is_gone_is_marked_lost() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    // 插件不知道实例没了（没发 gone），只有探活能看出来。
+    std::fs::write(s.fake_dir().join("stopped"), "r2\n").unwrap();
+    backdate_reports(&s, "j1", 90);
+    wait_until("探活发现实例不在了", || {
+        s.json(&["task", "get", "j1"])["state"] == "lost"
+    });
+    wait_until("上级收到结束通知", || got(&s, "r1", "j1「一」丢失"));
+}
+
+#[test]
+fn a_quiet_worker_that_cannot_be_probed_is_reported_to_its_superior() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "bad-probe");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    assert_eq!(
+        s.json(&["task", "get", "j1"])["state"],
+        "running",
+        "先领到手"
+    );
+    backdate_reports(&s, "j1", 90);
+    wait_until("探不出死活才提醒上级", || {
+        got(&s, "r1", "查不到执行者 r2 的实例状态")
+    });
+}
+
+#[test]
+fn a_quiet_worker_with_nobody_to_tell_still_records_the_check() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "bad-probe");
+    // 操作者直接建的任务：上级就是操作者，探不出死活也没处说。
+    s.json_as(None, &["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    backdate_reports(&s, "j1", 90);
+    wait_until("这一期照样记一笔检查", || {
+        silent_checked_at(&s, "j1").is_some()
+    });
+    assert!(delivered_to(&s, "r1").is_empty(), "没有上级可通知");
+    assert_eq!(s.json_as(None, &["task", "get", "j1"])["state"], "running");
 }
 
 #[test]

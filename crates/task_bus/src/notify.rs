@@ -1,13 +1,17 @@
 //! 通知的判定：账本变化或者到了点，哪些事要通知谁。
 //!
-//! 全部是吃 [`Snapshot`] 吐 [`Notice`] 的纯函数，不碰账本；每条任务的
+//! 全部是吃 [`Snapshot`] 吐 [`Plan`] 的纯函数，不碰账本；每条任务的
 //! 「最近一次上报」由调用方查好了放在 [`Facts`] 里。三类通知（设计
 //! 2026-12-15 第 6 节）：任务结束通知上级、长时间没有上报提醒上级、
 //! 调度模式下执行方的附注通知调度 Agent。
+//!
+//! 长时间没有上报的那一类不直接发通知：先产出一条 [`Check`]，由调用方
+//! 探活之后决定——实例还在就只记一次检查，探不出死活才算异常、才通知
+//! （2026-12-15 补）。
 
 use std::collections::BTreeMap;
 
-use crate::model::{AgentState, Id, Task, TaskState, agent_addr, task_addr};
+use crate::model::{AgentState, Id, Task, TaskState, task_addr};
 use crate::notice;
 use crate::runtime::rules;
 use crate::store::Snapshot;
@@ -17,7 +21,7 @@ use crate::store::Snapshot;
 pub enum NoticeKind {
     /// 任务结束，请上级取结果。
     Result,
-    /// 长时间没有上报，请上级看一眼。
+    /// 静默到期又探不出实例死活，请上级看一眼。
     Silent,
     /// 调度模式下执行方写了附注，请调度 Agent 读。
     Notes,
@@ -30,6 +34,23 @@ pub struct Notice {
     pub task: Id,
     pub kind: NoticeKind,
     pub text: String,
+}
+
+/// 静默到期、需要先看一眼实例还在不在的任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    pub task: Id,
+    /// 执行方实例。
+    pub agent: Id,
+    /// 这条任务的静默时限（分钟），提醒的正文要用。
+    pub minutes: i64,
+}
+
+/// 这一轮算出来的东西：要送的通知，和要先探活的任务。
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub notices: Vec<Notice>,
+    pub checks: Vec<Check>,
 }
 
 /// 判定要用的时间参数。
@@ -48,9 +69,10 @@ pub struct Facts {
     pub last_note_ms: Option<i64>,
 }
 
-/// 这次要送的通知，按任务编号排。收件人得是还活着、有运行时 ID 的 Agent。
-pub fn plan(s: &Snapshot, facts: &BTreeMap<Id, Facts>, now: i64, limits: &Limits) -> Vec<Notice> {
-    let mut out = Vec::new();
+/// 这一轮要送的通知和要探活的任务，按任务编号排。通知的收件人得是还活着、
+/// 有运行时 ID 的 Agent；探活只对这样的实例有意义。
+pub fn plan(s: &Snapshot, facts: &BTreeMap<Id, Facts>, now: i64, limits: &Limits) -> Plan {
+    let mut out = Plan::default();
     for t in s.tasks.values() {
         let f = facts.get(&t.id).copied().unwrap_or_default();
         match t.state {
@@ -59,7 +81,7 @@ pub fn plan(s: &Snapshot, facts: &BTreeMap<Id, Facts>, now: i64, limits: &Limits
                     && due(t.result_notified_time, now, limits.renotify_ms)
                     && let Some(to) = reachable(s, rules::superior_of(s, t.id).0)
                 {
-                    out.push(Notice {
+                    out.notices.push(Notice {
                         agent: to,
                         task: t.id,
                         kind: NoticeKind::Result,
@@ -70,28 +92,24 @@ pub fn plan(s: &Snapshot, facts: &BTreeMap<Id, Facts>, now: i64, limits: &Limits
             TaskState::Running | TaskState::Blocked => {
                 let last = f.last_report_ms.max(f.last_note_ms);
                 let limit = t.silent_timeout.unwrap_or(limits.silent_default_ms);
+                // 静默到一个时限、而且这一期还没查过：交给调用方探活，
+                // 探到实例还在就什么都不做。
                 if let Some(last) = last
                     && now - last >= limit
-                    && t.silent_notified_time.is_none_or(|at| at < last)
-                    && let Some(to) = reachable(s, rules::superior_of(s, t.id).0)
+                    && due(t.silent_checked_time, now, limit)
+                    && let Some(who) = reachable(s, t.assignee_id)
                 {
-                    out.push(Notice {
-                        agent: to,
+                    out.checks.push(Check {
                         task: t.id,
-                        kind: NoticeKind::Silent,
-                        text: notice::silent(
-                            &task_addr(t.id),
-                            &t.title,
-                            limit / 60_000,
-                            t.assignee_id.map(agent_addr).as_deref().unwrap_or(""),
-                        ),
+                        agent: who,
+                        minutes: limit / 60_000,
                     });
                 }
                 if let Some(to) = report_recipient(s, t)
                     && let Some(last) = f.last_note_ms
                     && t.notes_notified_time.is_none_or(|at| at < last)
                 {
-                    out.push(Notice {
+                    out.notices.push(Notice {
                         agent: to,
                         task: t.id,
                         kind: NoticeKind::Notes,
@@ -111,7 +129,7 @@ fn due(last: Option<i64>, now: i64, gap: i64) -> bool {
 }
 
 /// 收件人得是活着的、有运行时 ID 的 Agent；操作者（`None`）和不在的都送不到。
-fn reachable(s: &Snapshot, agent: Option<Id>) -> Option<Id> {
+pub(crate) fn reachable(s: &Snapshot, agent: Option<Id>) -> Option<Id> {
     let id = agent?;
     let a = s.agents.get(&id)?;
     (a.state != AgentState::Gone && a.runtime_id.as_deref().is_some_and(|x| !x.is_empty()))
@@ -165,7 +183,7 @@ mod tests {
     #[test]
     fn an_ended_task_is_reported_to_its_superior_until_the_result_is_taken() {
         let mut s = ended(TaskState::Done);
-        let plan = |s: &Snapshot| plan(s, &BTreeMap::new(), 10 * MIN, &limits());
+        let plan = |s: &Snapshot| plan(s, &BTreeMap::new(), 10 * MIN, &limits()).notices;
         let notices = plan(&s);
         assert_eq!(
             (notices[0].agent, notices[0].task, notices[0].kind),
@@ -185,17 +203,23 @@ mod tests {
     fn an_ended_task_whose_superior_cannot_be_reached_is_not_sent() {
         let mut s = ended(TaskState::Lost);
         s.agents.get_mut(&1).unwrap().state = AgentState::Gone;
-        assert!(plan(&s, &BTreeMap::new(), 10 * MIN, &limits()).is_empty());
+        assert!(
+            plan(&s, &BTreeMap::new(), 10 * MIN, &limits())
+                .notices
+                .is_empty()
+        );
         s.agents.get_mut(&1).unwrap().state = AgentState::Idle;
         s.tasks.get_mut(&1).unwrap().owner_id = None;
         assert!(
-            plan(&s, &BTreeMap::new(), 10 * MIN, &limits()).is_empty(),
+            plan(&s, &BTreeMap::new(), 10 * MIN, &limits())
+                .notices
+                .is_empty(),
             "上级是操作者"
         );
     }
 
     #[test]
-    fn a_task_that_stopped_reporting_reminds_its_superior_once_per_silent_period() {
+    fn a_task_that_stopped_reporting_asks_for_a_liveness_check_once_per_silent_period() {
         let mut s = fixture();
         s.tasks
             .insert(1, task(1, None, Some(1), Some(2), TaskState::Running));
@@ -209,26 +233,35 @@ mod tests {
             )])
         };
         let now = 40 * MIN;
-        assert!(
-            plan(&s, &facts(20 * MIN), now, &limits()).is_empty(),
-            "20 分钟前才报过"
+        let plan =
+            |s: &Snapshot, facts: &BTreeMap<Id, Facts>, now: i64| plan(s, facts, now, &limits());
+        let idle = plan(&s, &facts(20 * MIN), now);
+        assert!(idle.checks.is_empty(), "20 分钟前才报过");
+        assert!(idle.notices.is_empty(), "不直接惊动上级");
+        let due = plan(&s, &facts(5 * MIN), now);
+        assert!(due.notices.is_empty());
+        assert_eq!(
+            (
+                due.checks[0].task,
+                due.checks[0].agent,
+                due.checks[0].minutes
+            ),
+            (1, 2, 30),
+            "到期先探活，探的是执行方",
         );
-        let notices = plan(&s, &facts(5 * MIN), now, &limits());
-        assert_eq!((notices[0].agent, notices[0].kind), (1, NoticeKind::Silent));
-        assert!(notices[0].text.contains("30 分钟"));
-        s.tasks.get_mut(&1).unwrap().silent_notified_time = Some(now);
+        s.tasks.get_mut(&1).unwrap().silent_checked_time = Some(now);
         assert!(
-            plan(&s, &facts(5 * MIN), now + MIN, &limits()).is_empty(),
-            "这个静默期已经提醒过"
+            plan(&s, &facts(5 * MIN), now + MIN).checks.is_empty(),
+            "这一期查过了"
         );
         assert!(
-            plan(&s, &facts(41 * MIN), 60 * MIN, &limits()).is_empty(),
+            plan(&s, &facts(41 * MIN), 60 * MIN).checks.is_empty(),
             "有新的上报后重新计时"
         );
         assert_eq!(
-            plan(&s, &facts(41 * MIN), 72 * MIN, &limits()).len(),
+            plan(&s, &facts(41 * MIN), 72 * MIN).checks.len(),
             1,
-            "又静默够久，再提醒一次"
+            "又静默够久，再查一次"
         );
     }
 
@@ -245,8 +278,8 @@ mod tests {
                 last_note_ms: None,
             },
         )]);
-        assert!(plan(&s, &facts, MIN, &limits()).is_empty());
-        assert_eq!(plan(&s, &facts, 2 * MIN, &limits()).len(), 1);
+        assert!(plan(&s, &facts, MIN, &limits()).checks.is_empty());
+        assert_eq!(plan(&s, &facts, 2 * MIN, &limits()).checks.len(), 1);
     }
 
     #[test]
@@ -264,8 +297,9 @@ mod tests {
                 last_note_ms: Some(3 * MIN),
             },
         )]);
-        let notices = plan(&s, &facts, 4 * MIN, &limits());
-        let notes: Vec<_> = notices
+        let first = plan(&s, &facts, 4 * MIN, &limits());
+        let notes: Vec<_> = first
+            .notices
             .iter()
             .filter(|n| n.kind == NoticeKind::Notes)
             .collect();
@@ -274,10 +308,11 @@ mod tests {
             (2, 11),
             "调度 Agent 是需求的持有者"
         );
-        assert!(notices[0].text.contains("tbus task notes j11"));
+        assert!(notes[0].text.contains("tbus task notes j11"));
         s.tasks.get_mut(&11).unwrap().notes_notified_time = Some(3 * MIN);
         assert!(
             plan(&s, &facts, 4 * MIN, &limits())
+                .notices
                 .iter()
                 .all(|n| n.kind != NoticeKind::Notes),
             "这条附注通知过了"
@@ -286,6 +321,7 @@ mod tests {
         s.tasks.get_mut(&10).unwrap().state = TaskState::Queued;
         assert!(
             plan(&s, &facts, 4 * MIN, &limits())
+                .notices
                 .iter()
                 .all(|n| n.kind != NoticeKind::Notes)
         );
@@ -296,6 +332,26 @@ mod tests {
         let mut s = fixture();
         s.tasks
             .insert(1, task(1, None, Some(1), Some(2), TaskState::Blocked));
-        assert!(plan(&s, &BTreeMap::new(), 100 * MIN, &limits()).is_empty());
+        let plan = plan(&s, &BTreeMap::new(), 100 * MIN, &limits());
+        assert!(plan.notices.is_empty() && plan.checks.is_empty());
+    }
+
+    #[test]
+    fn a_silent_task_whose_instance_is_not_reachable_is_not_checked() {
+        let mut s = fixture();
+        s.tasks
+            .insert(1, task(1, None, Some(1), Some(2), TaskState::Running));
+        s.agents.get_mut(&2).unwrap().runtime_id = None;
+        let facts = BTreeMap::from([(
+            1,
+            Facts {
+                last_report_ms: Some(0),
+                last_note_ms: None,
+            },
+        )]);
+        assert!(
+            plan(&s, &facts, 100 * MIN, &limits()).checks.is_empty(),
+            "没有运行时 ID 的实例探不了活"
+        );
     }
 }

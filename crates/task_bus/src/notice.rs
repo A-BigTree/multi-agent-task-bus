@@ -18,15 +18,16 @@ pub fn result(task: &str, title: &str, state: crate::model::TaskState) -> String
     )
 }
 
-/// 长时间没有上报的提醒：请上级看一眼，或者停掉执行方。
+/// 静默到期又探不出实例死活的提醒：这才算异常，请上级去看一眼。
+/// 实例还在的时候不发（2026-12-15 补：先探活，还在就不惊动上级）。
 pub fn silent(task: &str, title: &str, minutes: i64, holder: &str) -> String {
+    let who = if holder.is_empty() {
+        String::new()
+    } else {
+        format!("，也查不到执行者 {holder} 的实例状态")
+    };
     format!(
-        "[tbus] {task}「{title}」已经 {minutes} 分钟没有上报，运行 tbus task get {task} 查看{}。",
-        if holder.is_empty() {
-            String::new()
-        } else {
-            format!("，或 tbus agent stop {holder} 停掉它")
-        }
+        "[tbus] {task}「{title}」已经 {minutes} 分钟没有上报{who}。运行 tbus task get {task} 确认它还在不在。"
     )
 }
 
@@ -55,7 +56,7 @@ mod tests {
         );
         assert_eq!(
             silent("j6", "写测试", 30, "r3"),
-            "[tbus] j6「写测试」已经 30 分钟没有上报，运行 tbus task get j6 查看，或 tbus agent stop r3 停掉它。"
+            "[tbus] j6「写测试」已经 30 分钟没有上报，也查不到执行者 r3 的实例状态。运行 tbus task get j6 确认它还在不在。"
         );
         assert_eq!(
             report("j2"),

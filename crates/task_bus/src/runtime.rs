@@ -71,7 +71,15 @@ pub struct Core {
 }
 
 /// 通知循环多久扫一遍账本：静默提醒是按时间到的，账本不变也要到点触发。
-const NOTIFY_TICK: Duration = Duration::from_secs(10);
+/// 环境变量 `TBUS_NOTIFY_TICK_MS` 可以改，测试用它把间隔调小。
+fn notify_tick() -> Duration {
+    std::env::var("TBUS_NOTIFY_TICK_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(10))
+}
 /// 重试的起步秒数，每次失败翻倍。
 const RETRY_MIN_SECS: u64 = 1;
 
@@ -81,6 +89,13 @@ struct Claim {
     /// 插件的回答；对上账本时没有。
     ok: Option<IdentifyOk>,
     ledger_id: Option<Id>,
+}
+
+/// 静默到期探活的结果：实例还在、不在了，或者问不出结果。
+enum CheckOutcome {
+    Alive,
+    Gone,
+    Unknown,
 }
 
 impl Core {
@@ -874,10 +889,8 @@ impl Core {
             crate::view::task_detail(t, &s, None, notes, Vec::new())
         };
         self.wake.notify_waiters();
-        let s = self.store.snapshot().await?;
-        if let Some(agent) = s.tasks.get(&id).and_then(|t| t.assignee_id) {
-            self.pump(agent);
-        }
+        // 这一条结束之后，别人名下等它当前置的任务就可以送了。
+        self.pump_queued().await;
         Ok(detail)
     }
 
@@ -1147,15 +1160,17 @@ impl Core {
             tokio::pin!(notified);
             notified.as_mut().enable();
             self.notify_once().await;
+            self.pump_queued().await;
             tokio::select! {
-                _ = tokio::time::sleep(NOTIFY_TICK) => {}
+                _ = tokio::time::sleep(notify_tick()) => {}
                 _ = &mut notified => {}
             }
         }
     }
 
     /// 看一遍账：算出要送的通知，逐条送；送到了记任务上的时间列，送不到
-    /// 记下退避时刻。
+    /// 记下退避时刻。静默到期的不直接通知：先探活，实例还在就只记一次
+    /// 检查，探不出死活才算异常（2026-12-15 补）。
     async fn notify_once(&self) {
         let Ok(s) = self.store.snapshot().await else {
             return;
@@ -1183,7 +1198,43 @@ impl Core {
             renotify_ms: self.config.renotify_ms(),
             silent_default_ms: self.config.silent_default_ms(),
         };
-        let notices = notify::plan(&s, &facts, now_ms(), &limits);
+        let plan = notify::plan(&s, &facts, now_ms(), &limits);
+        let mut notices = plan.notices;
+        for (check, outcome) in self.probe_checks(&plan.checks, &s).await {
+            match outcome {
+                CheckOutcome::Alive => self.record_check(check.task).await,
+                CheckOutcome::Gone => {
+                    if let Some(a) = s.agents.get(&check.agent) {
+                        self.on_gone(&a.runtime.clone(), &agent_addr(check.agent), "实例不在了")
+                            .await
+                            .ok();
+                    }
+                }
+                CheckOutcome::Unknown => {
+                    // 上级是操作者或已经不在了就没处说，这一期只记检查——
+                    // 不然每个节拍都要再问一次插件（真 `hc` 是要拉子进程的）。
+                    let Some(to) = notify::reachable(&s, rules::superior_of(&s, check.task).0)
+                    else {
+                        self.record_check(check.task).await;
+                        continue;
+                    };
+                    let Some(t) = s.tasks.get(&check.task) else {
+                        continue;
+                    };
+                    notices.push(Notice {
+                        agent: to,
+                        task: check.task,
+                        kind: NoticeKind::Silent,
+                        text: notice::silent(
+                            &task_addr(check.task),
+                            &t.title,
+                            check.minutes,
+                            &agent_addr(check.agent),
+                        ),
+                    });
+                }
+            }
+        }
         for n in notices {
             if !self.retry_due(n.agent) {
                 continue;
@@ -1226,8 +1277,88 @@ impl Core {
         }
     }
 
-    /// 这条通知记住了没有：结果通知记送达时间，静默提醒记送达时间，附注
-    /// 通知记「这条附注已经告诉过调度 Agent」。
+    /// 探活：把静默到期的实例按插件分组交给 `probe`，看谁还在。
+    /// 插件没就绪、调不上、答不成形的，这些实例算「不知道」——只有这种
+    /// 情况才惊动上级（2026-12-15 补）。
+    async fn probe_checks(
+        &self,
+        checks: &[notify::Check],
+        s: &Snapshot,
+    ) -> Vec<(notify::Check, CheckOutcome)> {
+        let mut groups: BTreeMap<String, Vec<notify::Check>> = BTreeMap::new();
+        for c in checks {
+            if let Some(a) = s.agents.get(&c.agent) {
+                groups.entry(a.runtime.clone()).or_default().push(*c);
+            }
+        }
+        let mut out = Vec::new();
+        for (plugin, group) in groups {
+            let unknown = || group.iter().map(|c| (*c, CheckOutcome::Unknown));
+            if self.plugins.state(&plugin) != PluginState::Ready {
+                out.extend(unknown());
+                continue;
+            }
+            let items: Vec<ProbeItem> = group
+                .iter()
+                .filter_map(|c| {
+                    let a = s.agents.get(&c.agent)?;
+                    Some(ProbeItem {
+                        instance: agent_addr(a.id),
+                        runtime_id: a.runtime_id.clone(),
+                    })
+                })
+                .collect();
+            let Ok(params) = serde_json::to_value(ProbeParams { instances: items }) else {
+                out.extend(unknown());
+                continue;
+            };
+            match self.plugins.call(&plugin, "probe", params).await {
+                Ok(reply) => match serde_json::from_value::<ProbeOk>(reply) {
+                    Ok(ok) => {
+                        for c in group {
+                            let instance = agent_addr(c.agent);
+                            let outcome = if ok.alive.iter().any(|a| a.instance == instance) {
+                                CheckOutcome::Alive
+                            } else if ok.gone.contains(&instance) {
+                                CheckOutcome::Gone
+                            } else {
+                                CheckOutcome::Unknown
+                            };
+                            out.push((c, outcome));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(plugin = %plugin, error = %error, "probe 的回答形状不对");
+                        out.extend(unknown());
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(plugin = %plugin, error = %error, "probe 调不上");
+                    out.extend(unknown());
+                }
+            }
+        }
+        out
+    }
+
+    /// 探到实例还在：这一期就算检查过了，不通知任何人。
+    async fn record_check(&self, task_id: Id) {
+        let _write = self.write_lock.lock().await;
+        let Ok(s) = self.store.snapshot().await else {
+            return;
+        };
+        let Some(t) = s.tasks.get(&task_id) else {
+            return;
+        };
+        let mut fresh = t.clone();
+        fresh.silent_checked_time = Some(now_ms());
+        if let Err(cause) = self.store.apply(&[Change::Task(fresh, None)]).await {
+            tracing::warn!(task = %task_addr(task_id), cause = %cause, "检查时间记不进账本");
+        }
+    }
+
+    /// 这条通知记住了没有：结果通知记送达时间，静默提醒记这一期已处理，
+    /// 附注通知记「这条附注已经告诉过调度 Agent」。
     async fn record_notice(&self, n: &Notice, note_time: Option<i64>) {
         let _write = self.write_lock.lock().await;
         let Ok(s) = self.store.snapshot().await else {
@@ -1240,7 +1371,7 @@ impl Core {
         let now = now_ms();
         match n.kind {
             NoticeKind::Result => fresh.result_notified_time = Some(now),
-            NoticeKind::Silent => fresh.silent_notified_time = Some(now),
+            NoticeKind::Silent => fresh.silent_checked_time = Some(now),
             NoticeKind::Notes => fresh.notes_notified_time = Some(note_time.unwrap_or(now)),
         }
         if let Err(cause) = self.store.apply(&[Change::Task(fresh, None)]).await {
@@ -1273,6 +1404,25 @@ impl Core {
             return; // 常驻进程正在收摊
         };
         tokio::spawn(async move { core.deliver_pending(agent_id).await });
+    }
+
+    /// 前置刚齐的任务可能在别人名下排着队：扫一遍账本，把有可送任务的
+    /// 实例都推一遍。一条任务结束之后调（2026-12-15 补：j1 完成，
+    /// 早先派给别人的 j2 才会被送出去）。
+    async fn pump_queued(&self) {
+        let Ok(s) = self.store.snapshot().await else {
+            return;
+        };
+        let agents: BTreeSet<Id> = s
+            .tasks
+            .values()
+            .filter(|t| t.state == TaskState::Queued)
+            .filter_map(|t| t.assignee_id)
+            .filter(|id| flow::next_delivery(&s, *id).is_some())
+            .collect();
+        for id in agents {
+            self.pump(id);
+        }
     }
 
     /// 给一个实例发一条即时通知（附注的通知）：在后台送，不记账、不占

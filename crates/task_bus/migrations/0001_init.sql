@@ -23,7 +23,7 @@ CREATE TABLE tasks (
     type TEXT NOT NULL DEFAULT 'task',
     silent_timeout INTEGER,
     result_notified_time INTEGER,
-    silent_notified_time INTEGER,
+    silent_checked_time INTEGER,
     notes_notified_time INTEGER
 );
 

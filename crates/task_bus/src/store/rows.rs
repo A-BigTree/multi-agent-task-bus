@@ -89,7 +89,7 @@ pub struct TaskRow {
     pub task_type: TaskType,
     pub silent_timeout: Option<i64>,
     pub result_notified_time: Option<i64>,
-    pub silent_notified_time: Option<i64>,
+    pub silent_checked_time: Option<i64>,
     pub notes_notified_time: Option<i64>,
 }
 
@@ -120,7 +120,7 @@ impl TryFrom<TaskRow> for Task {
             task_type: row.task_type,
             silent_timeout: row.silent_timeout,
             result_notified_time: row.result_notified_time,
-            silent_notified_time: row.silent_notified_time,
+            silent_checked_time: row.silent_checked_time,
             notes_notified_time: row.notes_notified_time,
         })
     }
@@ -149,7 +149,7 @@ impl From<&Task> for TaskRow {
             task_type: task.task_type,
             silent_timeout: task.silent_timeout,
             result_notified_time: task.result_notified_time,
-            silent_notified_time: task.silent_notified_time,
+            silent_checked_time: task.silent_checked_time,
             notes_notified_time: task.notes_notified_time,
         }
     }

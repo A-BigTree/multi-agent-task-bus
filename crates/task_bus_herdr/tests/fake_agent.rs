@@ -2,13 +2,13 @@
 //!
 //! 用法：`fake_agent <模式> <控制目录>`（缺参数立刻退出 0）。启动后先做
 //! 模式规定的启动动作（报 OSC 7501 终端状态、按需睡一会儿），然后逐行读
-//! 标准输入直到 EOF 就退出 0；worker 一族读到任务通知就去 `bus` 领任务、
+//! 标准输入直到 EOF 就退出 0；worker 一族读到任务通知就去 `tbus` 领任务、
 //! 申报结果，读到附注通知就去收附注。
 //!
-//! 怎么找到 `bus`：`BUS_BIN`（缺省 `"bus"`）和 `TASK_BUS_HOME` 先读环境
-//! 变量，没有就读 `<控制目录>/bus.env`（每行 `KEY=VALUE`）——真 `hc` 拉起
+//! 怎么找到 `tbus`：`TBUS_BIN`（缺省 `"tbus"`）和 `TASK_BUS_HOME` 先读环境
+//! 变量，没有就读 `<控制目录>/tbus.env`（每行 `KEY=VALUE`）——真 `hc` 拉起
 //! 的终端继承的是 core 的登录环境，测试的环境变量到不了它手里，靠这个
-//! 文件。两处都没有就按缺省来（`bus`、不设 `TASK_BUS_HOME`）。
+//! 文件。两处都没有就按缺省来（`tbus`、不设 `TASK_BUS_HOME`）。
 //!
 //! 模式（`osc` 列指明报不报 OSC 7501）：
 //! - `worker`（报）：可选等 `FAKE_AGENT_BOOT_MS`（缺省 0）后报 `idle`，
@@ -75,20 +75,20 @@ fn main() {
     }
 }
 
-/// 替身本体：控制目录、终端身份、`bus` 的位置，外加要不要报 OSC。
+/// 替身本体：控制目录、终端身份、`tbus` 的位置，外加要不要报 OSC。
 struct Agent {
-    /// 控制目录：inbox 日志、claimed.jsonl、notes.jsonl、bus.env 都在这里。
+    /// 控制目录：inbox 日志、claimed.jsonl、notes.jsonl、tbus.env 都在这里。
     dir: PathBuf,
     /// 终端身份：`HC_TERMINAL_ID`，没有就 `unknown`（真 `hc` 下一定有）。
     terminal: String,
-    /// 怎么找到 `bus`。
+    /// 怎么找到 `tbus`。
     bus: Bus,
     /// 报不报 OSC 7501：silent、lurk、exit-soon 不报。
     osc: bool,
 }
 
 impl Agent {
-    /// 从模式、控制目录和终端身份拼出替身；`bus` 的位置在这时定死。
+    /// 从模式、控制目录和终端身份拼出替身；`tbus` 的位置在这时定死。
     fn new(mode: &str, dir: &Path, terminal: &str) -> Agent {
         Agent {
             dir: dir.to_owned(),
@@ -107,7 +107,7 @@ impl Agent {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             self.record_inbox(&line);
-            if line.contains("[bus] 新任务 ") {
+            if line.contains("[tbus] 新任务 ") {
                 self.claim_and_report();
             } else if line.contains("有新附注")
                 && let Some(task) = note_number(&line)
@@ -255,24 +255,24 @@ impl Agent {
     }
 }
 
-/// 怎么找到 `bus`：可执行文件路径加可选的 `TASK_BUS_HOME`。
+/// 怎么找到 `tbus`：可执行文件路径加可选的 `TASK_BUS_HOME`。
 struct Bus {
-    /// `bus` 可执行文件；缺省 `"bus"`（靠 PATH）。
+    /// `tbus` 可执行文件；缺省 `"tbus"`（靠 PATH）。
     bin: String,
     /// 隔离的 `TASK_BUS_HOME`；没有就不设（用调用环境里的）。
     home: Option<String>,
 }
 
 impl Bus {
-    /// 先读环境变量，没有就读 `<控制目录>/bus.env`——真 `hc` 拉起的终端
+    /// 先读环境变量，没有就读 `<控制目录>/tbus.env`——真 `hc` 拉起的终端
     /// 继承的是 core 的登录环境，测试的环境变量到不了它手里，靠这个文件。
     fn find(dir: &Path) -> Bus {
-        let file = read_bus_env(dir);
-        let bin = std::env::var("BUS_BIN")
+        let file = read_tbus_env(dir);
+        let bin = std::env::var("TBUS_BIN")
             .ok()
             .filter(|value| !value.is_empty())
-            .or_else(|| find_env(&file, "BUS_BIN"))
-            .unwrap_or_else(|| "bus".to_owned());
+            .or_else(|| find_env(&file, "TBUS_BIN"))
+            .unwrap_or_else(|| "tbus".to_owned());
         let home = std::env::var("TASK_BUS_HOME")
             .ok()
             .filter(|value| !value.is_empty())
@@ -280,8 +280,8 @@ impl Bus {
         Bus { bin, home }
     }
 
-    /// 跑一条 `bus` 子命令，回它的 stdout；身份变量（`HC_TERMINAL_ID`）
-    /// 随父环境原样继承过去。`bus` 拉不起来（`BUS_BIN` 指错、真 `hc` 终端
+    /// 跑一条 `tbus` 子命令，回它的 stdout；身份变量（`HC_TERMINAL_ID`）
+    /// 随父环境原样继承过去。`tbus` 拉不起来（`TBUS_BIN` 指错、真 `hc` 终端
     /// 的登录环境 PATH 里没有）是预期内的环境状况：记一行日志回空串，
     /// 调用方落进「没领到」的 Null 分支，替身继续活着，不 panic。
     fn run(&self, args: &[&str]) -> String {
@@ -300,10 +300,10 @@ impl Bus {
     }
 }
 
-/// 读 `<控制目录>/bus.env`：每行 `KEY=VALUE`，空行和 `#` 开头的跳过；
+/// 读 `<控制目录>/tbus.env`：每行 `KEY=VALUE`，空行和 `#` 开头的跳过；
 /// 文件不存在就当空表。
-fn read_bus_env(dir: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(dir.join("bus.env")) else {
+fn read_tbus_env(dir: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(dir.join("tbus.env")) else {
         return Vec::new();
     };
     text.lines()
@@ -326,12 +326,12 @@ fn find_env(entries: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
-/// 从一行里抽出「j<数字>」的任务号：从 `[bus] ` 那里开始找第一个 `j` 后面
+/// 从一行里抽出「j<数字>」的任务号：从 `[tbus] ` 那里开始找第一个 `j` 后面
 /// 跟着的连续数字。通知可能被真实 `hc send` 包进 `<hc from="t3 master">…</hc>`，
 /// 所以不假设它在行首。
 fn note_number(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
-    let start = line.find("[bus]").unwrap_or(0);
+    let start = line.find("[tbus]").unwrap_or(0);
     for i in start..bytes.len() {
         if bytes[i] == b'j' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
             let mut end = i + 1;
@@ -381,7 +381,7 @@ fn append_line(path: &Path, line: &str) {
 mod tests {
     use super::*;
 
-    /// `BUS_BIN` 指到不存在的路径时不 panic：回空串（调用方落进「没领到」
+    /// `TBUS_BIN` 指到不存在的路径时不 panic：回空串（调用方落进「没领到」
     /// 的 Null 分支，记一条后回 idle），替身继续活着。
     #[test]
     fn a_missing_bus_binary_returns_empty_output_instead_of_panicking() {

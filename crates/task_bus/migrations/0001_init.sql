@@ -1,4 +1,7 @@
 -- 账本初始结构：四张表。不用 SQL 外键，枚举存 snake_case 文字，时间存毫秒，JSON 字段存文字。
+-- tasks.type 区分普通任务（task）和需求（req）；silent_timeout 是这条任务的静默时限
+-- （毫秒，空表示用配置默认值）；三个 *_notified_time 是总线最近一次把对应通知送进
+-- 运行时的时间，用来去重和重试。
 CREATE TABLE tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -16,7 +19,12 @@ CREATE TABLE tasks (
     create_time INTEGER NOT NULL,
     update_time INTEGER NOT NULL,
     ended_time INTEGER,
-    collected_time INTEGER
+    collected_time INTEGER,
+    type TEXT NOT NULL DEFAULT 'task',
+    silent_timeout INTEGER,
+    result_notified_time INTEGER,
+    silent_checked_time INTEGER,
+    notes_notified_time INTEGER
 );
 
 CREATE TABLE agents (

@@ -1,37 +1,79 @@
-# 发布工作流：推送 `v*` 标签时自动构建双平台发布包并创建 GitHub Release。
+# 发布工作流：`release/v*` 分支的 PR 合入 master 后自动构建双平台发布包并创建 GitHub Release。
 #
 # 用法：
-#   git tag v0.1.0 && git push origin v0.1.0
+#   1. 从 master 开 `release/vX.Y.Z` 分支，写版本说明 `docs/releases/vX.Y.Z.md`
+#      （第一行是 `# vX.Y.Z`，模板见 `docs/releases/README.md`）。
+#   2. 开 PR 合入 master。合并后本工作流校验版本说明、构建双平台发布包，
+#      在合并提交上自动打 tag `vX.Y.Z` 并创建 GitHub Release。
 #
-# 产物：task-bus-<版本>-<目标三元组>.tar.gz（内含 bus、bus-plugin-herdr、README）
-#       及同名 .sha256 校验文件。插件必须和 bus 放在一起——配置里的
-#       command = ["bus-plugin-herdr"] 按相对查找，两者成对分发。
+# 产物：task-bus-<版本>-<目标三元组>.tar.gz（内含 tbus、tbus-plugin-herdr、README、
+#       install.sh）及同名 .sha256 校验文件。插件必须和 tbus 放在一起——配置里的
+#       command = ["tbus-plugin-herdr"] 按相对查找，两者成对分发。
 #
 # 说明：Linux 目标用 gnu（runner 的 glibc 构建）；要出更便携的静态包可加
 # x86_64-unknown-linux-musl 目标（需在构建步前安装 musl-tools）。
+# 用 GITHUB_TOKEN 创建的 tag 不会再触发 `on: push: tags` 的工作流，所以构建和
+# 发布都放在这里，不另起 tag 触发的 workflow。
 
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  pull_request:
+    types: [closed]
+    branches: [master]
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   guard:
-    name: 标签必须已在 master 上（先合并 PR，再打标签）
+    name: 校验发版 PR
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/v')
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      notes: ${{ steps.version.outputs.notes }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
-      - uses: actions/checkout@v7
-      - run: |
-          git fetch --no-tags origin master
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
-            echo "::error::标签指向的提交不在 master 上。请先合并 PR，再在 master 上打标签。"
+      - name: 分支名带版本，合并提交可用
+        id: version
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          tag="${HEAD_REF#release/}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::发版分支名要写成 release/vX.Y.Z，收到 $HEAD_REF"
             exit 1
           fi
-          echo "标签已在 master 上，继续发布。"
+          if [ -z "$MERGE_SHA" ] || [ "$MERGE_SHA" = "null" ]; then
+            echo "::error::拿不到合并提交的 SHA"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "notes=docs/releases/${tag}.md" >> "$GITHUB_OUTPUT"
+          echo "sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.version.outputs.sha }}
+      - name: 版本说明存在且标题对得上
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          NOTES: ${{ steps.version.outputs.notes }}
+        run: |
+          if [ ! -f "$NOTES" ]; then
+            echo "::error::缺少版本说明 $NOTES：在发版 PR 里补上再合并"
+            exit 1
+          fi
+          first="$(sed -n '1p' "$NOTES" | tr -d '\r')"
+          if [ "$first" != "# ${TAG}" ]; then
+            echo "::error::$NOTES 的第一行应为 '# ${TAG}'，收到 '$first'"
+            exit 1
+          fi
 
   build:
     name: build ${{ matrix.target }}
@@ -47,6 +89,8 @@ jobs:
             os: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -54,14 +98,15 @@ jobs:
         run: cargo build --release --workspace --target ${{ matrix.target }}
       - name: Package
         shell: bash
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          version="${GITHUB_REF_NAME}"
-          out="task-bus-${version}-${{ matrix.target }}"
-          mkdir -p "$out/bin" "$out/plugins/bus-plugin-herdr"
-          cp "target/${{ matrix.target }}/release/bus" "$out/bin/"
-          cp "target/${{ matrix.target }}/release/bus-plugin-herdr" "$out/plugins/bus-plugin-herdr/"
+          out="task-bus-${TAG}-${{ matrix.target }}"
+          mkdir -p "$out/bin" "$out/plugins/tbus-plugin-herdr"
+          cp "target/${{ matrix.target }}/release/tbus" "$out/bin/"
+          cp "target/${{ matrix.target }}/release/tbus-plugin-herdr" "$out/plugins/tbus-plugin-herdr/"
           cp README.md scripts/install.sh "$out/"
-          chmod +x "$out/bin/bus" "$out/plugins/bus-plugin-herdr/bus-plugin-herdr" "$out/install.sh"
+          chmod +x "$out/bin/tbus" "$out/plugins/tbus-plugin-herdr/tbus-plugin-herdr" "$out/install.sh"
           tar czf "$out.tar.gz" "$out"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$out.tar.gz" > "$out.tar.gz.sha256"
@@ -78,20 +123,30 @@ jobs:
 
   release:
     name: create release
-    needs: build
+    needs: [guard, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
+      - name: 拼发布说明
+        env:
+          NOTES: ${{ needs.guard.outputs.notes }}
+        run: |
+          {
+            cat "$NOTES"
+            printf '\n'
+            cat .github/release-footer.md
+          } > release-body.md
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.guard.outputs.tag }}
+          target_commitish: ${{ needs.guard.outputs.sha }}
+          name: ${{ needs.guard.outputs.tag }}
+          body_path: release-body.md
           files: dist/*
-          body: |
-            解压后运行 `./install.sh`：`bus` 装到 `~/.task-bus/bin/` 并自动加入 PATH，
-            插件装到 `~/.task-bus/plugins/bus-plugin-herdr/`（默认目标可用参数改，
-            如 `sudo ./install.sh /usr/local`）。脚本最后会打印现成的配置段——
-            插件不在 PATH 上，配置里的 `command` 用它给出的绝对路径；
-            配置与使用说明见 README。

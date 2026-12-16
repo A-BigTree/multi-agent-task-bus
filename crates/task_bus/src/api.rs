@@ -2,28 +2,43 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::methods;
-use crate::model::{Error, parse_agent_addr, parse_task_addr};
+use crate::model::{Error, TaskState, parse_agent_addr, parse_task_addr};
+
+/// 分钟换成毫秒；给了就得是正数。
+fn minutes_to_ms(minutes: Option<i64>) -> Result<Option<i64>, RpcError> {
+    minutes
+        .map(|m| {
+            if m <= 0 {
+                Err(RpcError::invalid_params(format!(
+                    "静默时限得是正的分钟数，收到 {m}"
+                )))
+            } else {
+                Ok(m * 60_000)
+            }
+        })
+        .transpose()
+}
 use crate::paths::Paths;
 use crate::plugin::Host;
 use crate::plugin_proto::PROTOCOL;
 use crate::rpc::{self, RpcError};
 use crate::runtime::Core;
-use crate::view::{AgentView, KindView, NoteView, TaskDetailView, TaskView};
-use crate::wait::{WaitResult, Watch};
+use crate::view::{AgentView, KindView, NoteView, ReqView, TaskDetailView, TaskView};
 
 pub mod types;
 
 use types::{
     AgentClaimParams, AgentCreateParams, AgentKindsParams, AgentListParams, AgentStopParams,
-    DiscoverParams, HelloParams, HelloResult, PluginStatus, StatusParams, StatusResult, StopParams,
-    TaskAddParams, TaskCancelParams, TaskDispatchParams, TaskGetParams, TaskListParams,
-    TaskNextParams, TaskNoteParams, TaskNotesParams, TaskReportParams, TaskWaitParams,
+    DiscoverParams, HelloParams, HelloResult, PluginStatus, ReqInitParams, ReqInitResult,
+    ReqListParams, StatusParams, StatusResult, StopParams, TaskAddParams, TaskCancelParams,
+    TaskDispatchParams, TaskGetParams, TaskListParams, TaskNextParams, TaskNoteParams,
+    TaskNotesParams, TaskReportParams,
 };
 
 /// 调用方上下文：一条方法调用能碰到的东西。
@@ -155,13 +170,14 @@ async fn task_add(call: &Call<'_>, p: TaskAddParams) -> Result<TaskView, RpcErro
 async fn task_dispatch(call: &Call<'_>, p: TaskDispatchParams) -> Result<TaskView, RpcError> {
     let id = parse_task_addr(&p.id).map_err(Error::rpc)?;
     let to = parse_agent_addr(&p.to).map_err(Error::rpc)?;
+    let silent = minutes_to_ms(p.silent_timeout)?;
     let by = call
         .core
         .identify(&p.caller.caller)
         .await
         .map_err(Error::rpc)?;
     call.core
-        .task_dispatch(by, id, to)
+        .task_dispatch(by, id, to, silent)
         .await
         .map_err(Error::rpc)
 }
@@ -185,13 +201,30 @@ async fn task_list(call: &Call<'_>, p: TaskListParams) -> Result<Vec<TaskView>, 
         .map(parse_task_addr)
         .transpose()
         .map_err(Error::rpc)?;
+    let req = p
+        .req
+        .as_deref()
+        .map(parse_task_addr)
+        .transpose()
+        .map_err(Error::rpc)?;
+    let assignee = p
+        .assignee
+        .as_deref()
+        .map(parse_agent_addr)
+        .transpose()
+        .map_err(Error::rpc)?;
+    let states = p
+        .states
+        .iter()
+        .map(|s| s.parse::<TaskState>().map_err(Error::rpc))
+        .collect::<Result<Vec<_>, _>>()?;
     let by = call
         .core
         .identify(&p.caller.caller)
         .await
         .map_err(Error::rpc)?;
     call.core
-        .task_list(by, under, p.all)
+        .task_list(by, under, p.all, req, &states, assignee)
         .await
         .map_err(Error::rpc)
 }
@@ -255,45 +288,24 @@ async fn task_notes(call: &Call<'_>, p: TaskNotesParams) -> Result<Vec<NoteView>
     call.core.task_notes(by, id).await.map_err(Error::rpc)
 }
 
-/// `task.wait`：认人，等到范围内有要处理的事，或者到点签到。
-/// 地址先验，免得认了人又用不上。
-async fn task_wait(call: &Call<'_>, p: TaskWaitParams) -> Result<WaitResult, RpcError> {
-    let tasks = p
-        .tasks
-        .iter()
-        .map(|addr| parse_task_addr(addr).map_err(Error::rpc))
-        .collect::<Result<Vec<_>, RpcError>>()?;
-    let under = p
-        .under
-        .as_deref()
-        .map(parse_task_addr)
-        .transpose()
-        .map_err(Error::rpc)?;
-    let watch = if !tasks.is_empty() {
-        Watch::Ids(tasks)
-    } else if let Some(root) = under {
-        Watch::Under(root)
-    } else {
-        Watch::MyLayer
-    };
-    let timeout = match p.timeout {
-        None => call.config.wait_timeout(),
-        Some(secs) => {
-            if !secs.is_finite() || secs < 0.0 {
-                return Err(RpcError::invalid_params(format!(
-                    "等的时间得是非负的秒数，收到 {secs}"
-                )));
-            }
-            Duration::try_from_secs_f64(secs)
-                .map_err(|_| RpcError::invalid_params(format!("等的时间超出上限，收到 {secs}")))?
-        }
-    };
+/// `req.init`：认人，建一条需求并指定它的调度 Agent。
+async fn req_init(call: &Call<'_>, p: ReqInitParams) -> Result<ReqInitResult, RpcError> {
     let by = call
         .core
         .identify(&p.caller.caller)
         .await
         .map_err(Error::rpc)?;
-    call.core.wait(by, watch, timeout).await.map_err(Error::rpc)
+    call.core.req_init(by, &p).await.map_err(Error::rpc)
+}
+
+/// `req.list`：认人，列范围内的需求。
+async fn req_list(call: &Call<'_>, p: ReqListParams) -> Result<Vec<ReqView>, RpcError> {
+    let by = call
+        .core
+        .identify(&p.caller.caller)
+        .await
+        .map_err(Error::rpc)?;
+    call.core.req_list(by).await.map_err(Error::rpc)
 }
 
 /// 总线的 OpenRPC 文档。
@@ -312,16 +324,17 @@ methods! { &Call<'_>;
     "agent.kinds" => agent_kinds, AgentKindsParams => Vec<KindView>, "现在能建的种类。", errors ["invalid_params", "unavailable"];
     "agent.stop" => agent_stop, AgentStopParams => AgentView, "让插件停掉一个实例，账本记成 gone。", errors ["invalid_params", "not_found", "unavailable", "gone"];
     "agent.claim" => agent_claim, AgentClaimParams => AgentView, "把一个 Agent 的映射换到调用方现在的终端。", errors ["invalid_params", "not_found", "unavailable", "gone", "not_claimable"];
-    "task.add" => task_add, TaskAddParams => TaskView, "建一条任务：标题、简述，可选全文、父任务、前置；带 to 的建好就派。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable"];
-    "task.dispatch" => task_dispatch, TaskDispatchParams => TaskView, "把任务派给一个 Agent：通知送过去，它领取之后开始干。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable", "gone"];
+    "req.init" => req_init, ReqInitParams => ReqInitResult, "建一条需求并指定它的调度 Agent：self 是调用方自己，r<n> 是已有的 Agent，种类名是新拉一个。", errors ["invalid_params", "not_found", "unavailable", "gone", "usage", "not_dispatchable"];
+    "req.list" => req_list, ReqListParams => Vec<ReqView>, "范围内的需求，每条带全部后代按状态的计数。", errors ["invalid_params", "unavailable"];
+    "task.add" => task_add, TaskAddParams => TaskView, "建一条任务：标题、简述，可选全文、父任务、前置、静默时限；带 to 的建好就派。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable"];
+    "task.dispatch" => task_dispatch, TaskDispatchParams => TaskView, "把任务派给一个 Agent：通知送过去，它领取之后开始干；可以顺便指定静默时限。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable", "gone"];
     "task.cancel" => task_cancel, TaskCancelParams => TaskView, "取消一条还没被领取的任务，没结束的后代一起取消。", errors ["invalid_params", "not_found", "unavailable", "not_dispatchable", "held", "has_running_children"];
-    "task.list" => task_list, TaskListParams => Vec<TaskView>, "自己范围里的任务，默认只列没结束的。", errors ["invalid_params", "not_found", "unavailable"];
+    "task.list" => task_list, TaskListParams => Vec<TaskView>, "自己范围里的任务，默认只列没结束的；可以按所属需求、状态、执行方筛选。", errors ["invalid_params", "not_found", "unavailable"];
     "task.get" => task_get, TaskGetParams => TaskDetailView, "一条任务的详情：状态、前置、附注，可选全文和流转记录。", errors ["invalid_params", "not_found", "unavailable"];
     "task.next" => task_next, TaskNextParams => Option<TaskDetailView>, "领取派给自己的下一条任务：转进行中，回详情、全文和附注；没有就回空。", errors ["unavailable", "usage"];
     "task.report" => task_report, TaskReportParams => TaskDetailView, "申报进度：running、blocked（问题落成附注）、done、failed（带结果）。", errors ["invalid_params", "not_found", "unavailable", "not_open", "children_pending"];
     "task.note" => task_note, TaskNoteParams => TaskDetailView, "在任务上写一条附注：经手人、持有者、上级、操作者都行。", errors ["invalid_params", "not_found", "unavailable"];
     "task.notes" => task_notes, TaskNotesParams => Vec<NoteView>, "一条任务的附注，按先后排。", errors ["invalid_params", "not_found", "unavailable"];
-    "task.wait" => task_wait, TaskWaitParams => WaitResult, "等范围内的任务出现需要调用方处理的事，或者到点签到。", errors ["invalid_params", "not_found", "unavailable"];
 }
 
 #[cfg(test)]
@@ -342,6 +355,8 @@ mod tests {
                 "agent.kinds",
                 "agent.stop",
                 "agent.claim",
+                "req.init",
+                "req.list",
                 "task.add",
                 "task.dispatch",
                 "task.cancel",
@@ -350,8 +365,7 @@ mod tests {
                 "task.next",
                 "task.report",
                 "task.note",
-                "task.notes",
-                "task.wait"
+                "task.notes"
             ]
         );
     }
@@ -376,6 +390,8 @@ mod tests {
             "agent.kinds",
             "agent.stop",
             "agent.claim",
+            "req.init",
+            "req.list",
             "task.add",
             "task.dispatch",
             "task.cancel",
@@ -385,7 +401,6 @@ mod tests {
             "task.report",
             "task.note",
             "task.notes",
-            "task.wait",
         ] {
             assert!(names.contains(&name), "{name} 不在文档里");
         }
@@ -400,6 +415,9 @@ mod tests {
         assert!(
             doc["components"]["schemas"]["TaskDetailView"]["properties"]["blocked_by"].is_object()
         );
-        assert!(doc["components"]["schemas"]["WaitResult"]["properties"]["actions"].is_object());
+        assert!(doc["components"]["schemas"]["ReqView"]["properties"]["counts"].is_object());
+        assert!(
+            doc["components"]["schemas"]["ReqInitResult"]["properties"]["scheduler"].is_object()
+        );
     }
 }

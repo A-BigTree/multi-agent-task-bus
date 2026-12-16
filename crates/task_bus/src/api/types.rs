@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::TaskState;
+use crate::view::{AgentView, TaskView};
 
 /// 调用方的身份环境变量。schema 里跳过（`#[schemars(skip)]`），CLI 里也跳过
 /// （`#[arg(skip)]`），只有 serde 线上认识它。
@@ -86,7 +87,7 @@ pub struct DiscoverParams {
 /// `agent.create` 的参数。
 #[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
 pub struct AgentCreateParams {
-    /// 要建的种类，`bus agent kinds` 里列的。
+    /// 要建的种类，`tbus agent kinds` 里列的。
     pub kind: String,
     /// 工作目录，必须给。
     #[arg(long)]
@@ -97,6 +98,10 @@ pub struct AgentCreateParams {
     /// 用哪个插件；缺省先在调用方所在运行时的插件里找。
     #[arg(long)]
     pub plugin: Option<String>,
+    /// 拉起时接在种类命令后面的参数，按先后排。
+    #[arg(long = "arg")]
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(flatten)]
     #[command(flatten)]
     pub caller: CallerEnv,
@@ -138,6 +143,59 @@ pub struct AgentClaimParams {
     pub caller: CallerEnv,
 }
 
+/// `req.init` 的参数：建一条需求，并指定它的调度 Agent。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct ReqInitParams {
+    /// 需求的标题。
+    pub title: String,
+    /// 给 Agent 看的简述。
+    #[arg(long)]
+    pub summary: String,
+    /// 全文从哪个文件读，`-` 是标准输入。命令行把它读好了放进
+    /// `description` 送上，线上和 schema 里都不带。
+    #[arg(long = "description-file")]
+    #[schemars(skip)]
+    pub description_file: Option<String>,
+    /// 调度 Agent：`self` 是调用方自己，`r<n>` 是已有的 Agent，其余当成种类名
+    /// 新拉一个。
+    #[arg(long)]
+    pub scheduler: String,
+    /// 新拉调度 Agent 时的工作目录，这时必须给。
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// 新拉调度 Agent 时给人看的名字。
+    #[arg(long)]
+    pub name: Option<String>,
+    /// 新拉调度 Agent 时用哪个插件。
+    #[arg(long)]
+    pub plugin: Option<String>,
+    /// 新拉调度 Agent 时接在种类命令后面的参数，按先后排。
+    #[arg(long = "arg")]
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 需求的全文。命令行从 `--description-file` 读进来送上。
+    #[arg(skip)]
+    pub description: Option<String>,
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
+/// `req.init` 的回答：需求本身和它的调度 Agent。
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReqInitResult {
+    pub task: TaskView,
+    pub scheduler: AgentView,
+}
+
+/// `req.list` 的参数。
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct ReqListParams {
+    #[serde(flatten)]
+    #[command(flatten)]
+    pub caller: CallerEnv,
+}
+
 /// `task.add` 的参数。
 #[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
 pub struct TaskAddParams {
@@ -161,6 +219,9 @@ pub struct TaskAddParams {
     /// 建好就派给这个 Agent，`r2` 这样的地址。
     #[arg(long)]
     pub to: Option<String>,
+    /// 这条任务多久没有上报就提醒上级，分钟；不给就用配置的默认值。
+    #[arg(long = "silent-timeout")]
+    pub silent_timeout: Option<i64>,
     /// 任务的全文。命令行从 `--description-file` 读进来送上；
     /// 直接调方法的把文字放这里。
     #[arg(skip)]
@@ -178,6 +239,9 @@ pub struct TaskDispatchParams {
     /// 派给哪个 Agent，`r2` 这样的地址。
     #[arg(long)]
     pub to: String,
+    /// 这条任务多久没有上报就提醒上级，分钟；不给就用配置的默认值。
+    #[arg(long = "silent-timeout")]
+    pub silent_timeout: Option<i64>,
     #[serde(flatten)]
     #[command(flatten)]
     pub caller: CallerEnv,
@@ -201,7 +265,18 @@ pub struct TaskListParams {
     pub under: Option<String>,
     /// 连已经结束的也列上。
     #[arg(long)]
+    #[serde(default)]
     pub all: bool,
+    /// 只列属于这个需求的任务，`j1` 这样的地址。
+    #[arg(long)]
+    pub req: Option<String>,
+    /// 只列这些状态的任务，可以给多个。
+    #[arg(long = "state")]
+    #[serde(default)]
+    pub states: Vec<String>,
+    /// 只列派给这个 Agent 的任务，`r2` 这样的地址。
+    #[arg(long)]
+    pub assignee: Option<String>,
     #[serde(flatten)]
     #[command(flatten)]
     pub caller: CallerEnv,
@@ -214,9 +289,11 @@ pub struct TaskGetParams {
     pub id: String,
     /// 连全文一起给。
     #[arg(long)]
+    #[serde(default)]
     pub description: bool,
     /// 连状态流转记录一起给。
     #[arg(long)]
+    #[serde(default)]
     pub events: bool,
     #[serde(flatten)]
     #[command(flatten)]
@@ -300,23 +377,6 @@ pub struct TaskNoteParams {
 pub struct TaskNotesParams {
     /// 要看附注的任务，`j1` 这样的地址。
     pub id: String,
-    #[serde(flatten)]
-    #[command(flatten)]
-    pub caller: CallerEnv,
-}
-
-/// `task.wait` 的参数：等范围内的任务出现需要调用方处理的事。
-#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
-pub struct TaskWaitParams {
-    /// 只等点名的这几条，`j1` 这样的地址；给了就不管 `--under`。
-    #[serde(default)]
-    pub tasks: Vec<String>,
-    /// 只等这个任务的子树（不含它自己），`j1` 这样的地址。
-    #[arg(long)]
-    pub under: Option<String>,
-    /// 最多等多少秒；不给就读配置（缺省 180）。
-    #[arg(long)]
-    pub timeout: Option<f64>,
     #[serde(flatten)]
     #[command(flatten)]
     pub caller: CallerEnv,

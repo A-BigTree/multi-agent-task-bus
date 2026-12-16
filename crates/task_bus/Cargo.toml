@@ -7,7 +7,7 @@ publish = false
 autotests = false
 
 [[bin]]
-name = "bus"
+name = "tbus"
 path = "src/main.rs"
 
 # 假插件是端到端测试要拉起的可执行文件：注册成 bin，夹具才能用
@@ -36,5 +36,6 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+sqlx = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

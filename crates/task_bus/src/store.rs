@@ -15,8 +15,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use thiserror::Error;
 
 use crate::model::{
-    Agent, AgentOrigin, AgentState, Error, Event, Id, Note, Task, TaskState, agent_addr, now_ms,
-    task_addr,
+    Agent, AgentOrigin, AgentState, Error, Event, Id, Note, Task, TaskState, TaskType, agent_addr,
+    now_ms, task_addr,
 };
 
 mod rows;
@@ -119,6 +119,8 @@ pub struct TaskDraft {
     pub attempt: i64,
     pub delivery_error: Option<String>,
     pub result: Option<String>,
+    pub task_type: TaskType,
+    pub silent_timeout: Option<i64>,
 }
 
 impl Default for TaskDraft {
@@ -135,6 +137,8 @@ impl Default for TaskDraft {
             attempt: 1,
             delivery_error: None,
             result: None,
+            task_type: TaskType::Task,
+            silent_timeout: None,
         }
     }
 }
@@ -217,7 +221,8 @@ impl Store {
         let task_rows: Vec<TaskRow> = sqlx::query_as(
             "SELECT id, title, summary, description, parent_id, after_ids, owner_id, \
              assignee_id, state, attempt, delivered_time, delivery_error, result, create_time, \
-             update_time, ended_time, collected_time FROM tasks ORDER BY id",
+             update_time, ended_time, collected_time, type, silent_timeout, result_notified_time, \
+             silent_checked_time, notes_notified_time FROM tasks ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -264,11 +269,12 @@ impl Store {
         let row: TaskRow = sqlx::query_as(
             "INSERT INTO tasks (title, summary, description, parent_id, after_ids, owner_id, \
              assignee_id, state, attempt, delivered_time, delivery_error, result, create_time, \
-             update_time, ended_time, collected_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             update_time, ended_time, collected_time, type, silent_timeout)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              RETURNING id, title, summary, description, parent_id, after_ids, owner_id, \
              assignee_id, state, attempt, delivered_time, delivery_error, result, create_time, \
-             update_time, ended_time, collected_time",
+             update_time, ended_time, collected_time, type, silent_timeout, result_notified_time, \
+             silent_checked_time, notes_notified_time",
         )
         .bind(&draft.title)
         .bind(&draft.summary)
@@ -286,6 +292,8 @@ impl Store {
         .bind(now)
         .bind(None::<i64>)
         .bind(None::<i64>)
+        .bind(draft.task_type)
+        .bind(draft.silent_timeout)
         .fetch_one(&self.pool)
         .await?;
         row.try_into()
@@ -327,8 +335,9 @@ impl Store {
                         "UPDATE tasks SET title = ?1, summary = ?2, description = ?3, \
                          parent_id = ?4, after_ids = ?5, owner_id = ?6, assignee_id = ?7, \
                          state = ?8, attempt = ?9, delivered_time = ?10, delivery_error = ?11, \
-                         result = ?12, update_time = ?13, ended_time = ?14, collected_time = ?15 \
-                         WHERE id = ?16",
+                         result = ?12, update_time = ?13, ended_time = ?14, collected_time = ?15, \
+                         type = ?16, silent_timeout = ?17, result_notified_time = ?18, \
+                         silent_checked_time = ?19, notes_notified_time = ?20 WHERE id = ?21",
                     )
                     .bind(&row.title)
                     .bind(&row.summary)
@@ -345,6 +354,11 @@ impl Store {
                     .bind(row.update_time)
                     .bind(row.ended_time)
                     .bind(row.collected_time)
+                    .bind(row.task_type)
+                    .bind(row.silent_timeout)
+                    .bind(row.result_notified_time)
+                    .bind(row.silent_checked_time)
+                    .bind(row.notes_notified_time)
                     .bind(row.id)
                     .execute(&mut *tx)
                     .await?;
@@ -416,13 +430,38 @@ impl Store {
         .await?)
     }
 
-    /// 最近一次进入 `blocked` 的时刻；没阻塞过就是 `None`。
-    pub async fn last_blocked_ms(&self, task_id: Id) -> Result<Option<i64>, Error> {
+    /// 每条任务的附注条数，按任务编号排。
+    pub async fn note_counts(&self) -> Result<BTreeMap<Id, i64>, Error> {
+        Ok(sqlx::query_as::<_, (Id, i64)>(
+            "SELECT task_id, COUNT(*) FROM task_notes GROUP BY task_id",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
+    /// 持有者最近一次申报的时刻：它触发的、进入进行中或阻塞的流转记录里
+    /// 最晚的一条；没有就是 `None`。
+    pub async fn last_report_ms(&self, task_id: Id, holder: Id) -> Result<Option<i64>, Error> {
         let time: Option<i64> = sqlx::query_scalar(
-            "SELECT create_time FROM task_events WHERE task_id = ?1 AND to_state = 'blocked' \
-             ORDER BY id DESC LIMIT 1",
+            "SELECT MAX(create_time) FROM task_events WHERE task_id = ?1 AND actor_id = ?2 \
+             AND to_state IN ('running', 'blocked')",
         )
         .bind(task_id)
+        .bind(holder)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(time)
+    }
+
+    /// 某个作者在一条任务上最近一次写附注的时刻；没有就是 `None`。
+    pub async fn last_note_ms(&self, task_id: Id, author: Id) -> Result<Option<i64>, Error> {
+        let time: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(create_time) FROM task_notes WHERE task_id = ?1 AND author_id = ?2",
+        )
+        .bind(task_id)
+        .bind(author)
         .fetch_optional(&self.pool)
         .await?;
         Ok(time)
@@ -432,7 +471,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Agent, AgentState, Task, TaskState};
+    use crate::model::{Agent, AgentState, Task, TaskState, TaskType};
     use sqlx::sqlite::SqlitePool;
 
     async fn columns(pool: &SqlitePool, table: &str) -> Vec<String> {
@@ -468,7 +507,12 @@ mod tests {
                 "create_time",
                 "update_time",
                 "ended_time",
-                "collected_time"
+                "collected_time",
+                "type",
+                "silent_timeout",
+                "result_notified_time",
+                "silent_checked_time",
+                "notes_notified_time"
             ]
             .map(String::from)
         );
@@ -544,6 +588,53 @@ mod tests {
                 .as_ref()
                 .unwrap()["tool"],
             "mf"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_task_is_plain_and_the_extra_columns_round_trip() {
+        let store = Store::open_memory().await.unwrap();
+        let j = store.insert_task(&TaskDraft::default()).await.unwrap();
+        let fresh = &store.snapshot().await.unwrap().tasks[&j.id];
+        assert_eq!(fresh.task_type, TaskType::Task);
+        assert_eq!(
+            (
+                fresh.silent_timeout,
+                fresh.result_notified_time,
+                fresh.silent_checked_time,
+                fresh.notes_notified_time
+            ),
+            (None, None, None, None)
+        );
+        let mut changed = j.clone();
+        changed.task_type = TaskType::Req;
+        changed.silent_timeout = Some(120);
+        changed.result_notified_time = Some(7);
+        changed.silent_checked_time = Some(8);
+        changed.notes_notified_time = Some(9);
+        store.apply(&[Change::Task(changed, None)]).await.unwrap();
+        let back = &store.snapshot().await.unwrap().tasks[&j.id];
+        assert_eq!(back.task_type, TaskType::Req);
+        assert_eq!(
+            (
+                back.silent_timeout,
+                back.result_notified_time,
+                back.silent_checked_time,
+                back.notes_notified_time
+            ),
+            (Some(120), Some(7), Some(8), Some(9))
+        );
+        let req = store
+            .insert_task(&TaskDraft {
+                task_type: TaskType::Req,
+                silent_timeout: Some(30),
+                ..TaskDraft::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (req.task_type, req.silent_timeout),
+            (TaskType::Req, Some(30))
         );
     }
 

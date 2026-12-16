@@ -14,14 +14,14 @@
 //!   -- …` 自建，插件建的 worker 全挂它之下；`hc get`/`kill`/`rm` 只对
 //!   [`RealHc::track`] 登记过的地址；绝不跑不带 `--label` 的 `hc ls`。
 //! - **不继承开发机 shell 的 `HC_TERMINAL_ID`**：构造时从测试进程环境清掉，
-//!   守卫自己的 `hc` 调用不带这个变量（守卫只当旁观者），`bus` 调用的身份
+//!   守卫自己的 `hc` 调用不带这个变量（守卫只当旁观者），`tbus` 调用的身份
 //!   一律显式设成隔离主控。
-//! - **绝不停也不重启 core**：没有 `hc server stop/restart`（`bus server
+//! - **绝不停也不重启 core**：没有 `hc server stop/restart`（`tbus server
 //!   stop` 停的是测试自己的总线常驻进程，两码事）。
 //! - **零 LLM 费用**：Agent 全部由 `fake_agent` 扮演（真 OSC 7501），配置
 //!   里没有任何真实 Agent 命令。唯一的例外是文件末尾 `#[ignore]` 的真实
 //!   Agent 冒烟：须人同意、设了 `TASK_BUS_SMOKE_AGENT_CMD` 才会跑。
-//! - **清理走 RAII**：[`RealHc::drop`] 先停测试隔离的 `bus`，再只对登记的
+//! - **清理走 RAII**：[`RealHc::drop`] 先停测试隔离的 `tbus`，再只对登记的
 //!   地址逐个 `hc kill` + `hc rm`（已不存在的忽略）；测试失败也照清。
 
 mod common;
@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{bus_exe, herdr_config_text};
+use common::{herdr_config_text, tbus_exe};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -50,27 +50,27 @@ static SERIES: Mutex<()> = Mutex::new(());
 /// 本进程里第几个隔离主控：label 的去重序号。
 static MASTER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 一套隔离的测试环境外加真实 `hc` 的入口：临时目录里放着 `bus` 的
-/// `TASK_BUS_HOME`、fake_agent 的控制目录和工作目录；`bus`/插件/守卫自己
+/// 一套隔离的测试环境外加真实 `hc` 的入口：临时目录里放着 `tbus` 的
+/// `TASK_BUS_HOME`、fake_agent 的控制目录和工作目录；`tbus`/插件/守卫自己
 /// 的 `hc` 全走同一份显式环境（`HC_SOCKET` 钉死探活连通的 socket）。收摊
-/// （[`RealHc::drop`]）停掉测试隔离的 `bus`，只清理自己登记的自建终端。
+/// （[`RealHc::drop`]）停掉测试隔离的 `tbus`，只清理自己登记的自建终端。
 struct RealHc {
     /// 串行闸：活着就把本目标的别的测试挡在门外，Drop 时释放。
     _serial: MutexGuard<'static, ()>,
     /// 临时根目录，Drop 时自然删掉。
     _root: TempDir,
-    /// `bus` 的根目录（`TASK_BUS_HOME`，套接字在 `run/bus.sock`）。
+    /// `tbus` 的根目录（`TASK_BUS_HOME`，套接字在 `run/tbus.sock`）。
     home: PathBuf,
-    /// fake_agent 的控制目录（bus.env、exit-<终端> 都在这里）。
+    /// fake_agent 的控制目录（tbus.env、exit-<终端> 都在这里）。
     agent_dir: PathBuf,
     /// 工作目录（[`RealHc::root_str`] 给 `--cwd` 用）。
     work: PathBuf,
     /// 真实 `hc` 的绝对路径。
     hc: PathBuf,
-    /// 子进程共用的环境（`bus`、插件、守卫自己的 `hc` 全用这份；里面没有
-    /// `HC_TERMINAL_ID`——`bus` 的身份由 [`RealHc::bus_raw`] 显式设置）。
+    /// 子进程共用的环境（`tbus`、插件、守卫自己的 `hc` 全用这份；里面没有
+    /// `HC_TERMINAL_ID`——`tbus` 的身份由 [`RealHc::tbus_raw`] 显式设置）。
     env: BTreeMap<String, String>,
-    /// 隔离主控终端的地址（`bus` 调用的身份；插件建出的 worker 全挂它下）。
+    /// 隔离主控终端的地址（`tbus` 调用的身份；插件建出的 worker 全挂它下）。
     master: String,
     /// 本测试自建的终端地址：Drop 只清理这里登记的，绝不扫全量。
     tracked: Vec<String>,
@@ -149,23 +149,23 @@ impl RealHc {
             fs::create_dir_all(home.join(dir)).expect("建不了 TASK_BUS_HOME 的子目录");
         }
         // 真 hc 拉起的终端继承的是 core 的登录环境，测试的环境变量到不了它
-        // 手里：fake_agent 靠这个文件找到测试隔离的 `bus`，绝不碰用户默认的
+        // 手里：fake_agent 靠这个文件找到测试隔离的 `tbus`，绝不碰用户默认的
         // ~/.task-bus。
         fs::write(
-            agent_dir.join("bus.env"),
+            agent_dir.join("tbus.env"),
             format!(
-                "BUS_BIN={}\nTASK_BUS_HOME={}\n",
-                bus_exe().display(),
+                "TBUS_BIN={}\nTASK_BUS_HOME={}\n",
+                tbus_exe().display(),
                 home.display()
             ),
         )
-        .expect("写不了 bus.env");
+        .expect("写不了 tbus.env");
         // 插件配置和默认套件同一种（common 的种类表）：command 指到真插件、
         // hc = "hc" 走真 hc、detect = "HC_TERMINAL_ID"、ready_timeout = 5、
         // params.start = ["--no-notify"]；冒烟测试的 `extra_config` 原样接在
         // 末尾（多出一个真命令的种类）。
         let config = herdr_config_text(
-            env!("CARGO_BIN_EXE_bus-plugin-herdr"),
+            env!("CARGO_BIN_EXE_tbus-plugin-herdr"),
             &agent_dir.display().to_string(),
             extra_config,
         );
@@ -260,10 +260,10 @@ impl RealHc {
             .expect("跑不起来真实 hc")
     }
 
-    /// 跑一条 `bus` 子命令：身份是隔离主控（`HC_TERMINAL_ID`＝master），
+    /// 跑一条 `tbus` 子命令：身份是隔离主控（`HC_TERMINAL_ID`＝master），
     /// 握手带着它走，插件建的 worker 因此全挂在主控之下。
-    fn bus_raw<S: AsRef<str>>(&self, args: &[S]) -> Output {
-        Command::new(bus_exe())
+    fn tbus_raw<S: AsRef<str>>(&self, args: &[S]) -> Output {
+        Command::new(tbus_exe())
             .args(args.iter().map(AsRef::as_ref))
             .env_clear()
             .envs(&self.env)
@@ -272,40 +272,40 @@ impl RealHc {
             .expect("跑不起来 bus")
     }
 
-    /// 跑一条 `bus` 子命令（自动补 `--json`），断言成功并解析 stdout。
-    pub fn bus_json<S: AsRef<str>>(&self, args: &[S]) -> Value {
+    /// 跑一条 `tbus` 子命令（自动补 `--json`），断言成功并解析 stdout。
+    pub fn tbus_json<S: AsRef<str>>(&self, args: &[S]) -> Value {
         let shown: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
         let mut full = shown.clone();
         full.push("--json");
-        let out = self.bus_raw(&full);
+        let out = self.tbus_raw(&full);
         assert!(
             out.status.success(),
-            "bus {shown:?} 失败了（{}）：{}",
+            "tbus {shown:?} 失败了（{}）：{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
             panic!(
-                "bus {shown:?} 的 stdout 不是 JSON（{error}）：{}",
+                "tbus {shown:?} 的 stdout 不是 JSON（{error}）：{}",
                 String::from_utf8_lossy(&out.stdout)
             )
         })
     }
 
-    /// 跑一条 `bus` 子命令，断言失败，回退出码和 stderr 里的 `error` 对象。
+    /// 跑一条 `tbus` 子命令，断言失败，回退出码和 stderr 里的 `error` 对象。
     // 接口按任务书钉死；当前三个测试还没用到，先压住告警。
     #[allow(dead_code)]
-    pub fn bus_err<S: AsRef<str>>(&self, args: &[S]) -> (i32, Value) {
+    pub fn tbus_err<S: AsRef<str>>(&self, args: &[S]) -> (i32, Value) {
         let shown: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-        let out = self.bus_raw(&shown);
+        let out = self.tbus_raw(&shown);
         assert!(
             !out.status.success(),
-            "bus {shown:?} 竟然成功了：{}",
+            "tbus {shown:?} 竟然成功了：{}",
             String::from_utf8_lossy(&out.stdout)
         );
         let parsed: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|error| {
             panic!(
-                "bus {shown:?} 的 stderr 不是 JSON（{error}）：{}",
+                "tbus {shown:?} 的 stderr 不是 JSON（{error}）：{}",
                 String::from_utf8_lossy(&out.stderr)
             )
         });
@@ -377,8 +377,8 @@ impl Drop for RealHc {
         // 1. 先停测试隔离的 bus 常驻进程（TASK_BUS_HOME 钉在临时目录，碰不
         //    到用户默认的 ~/.task-bus）：停了它，插件和它手下的 hc events
         //    一起收摊，后面清理终端就不会再触发 gone 通知。等套接字消失。
-        let _ = self.bus_raw(&["server", "stop"]);
-        let sock = self.home.join("run").join("bus.sock");
+        let _ = self.tbus_raw(&["server", "stop"]);
+        let sock = self.home.join("run").join("tbus.sock");
         let deadline = Instant::now() + Duration::from_secs(5);
         while sock.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
@@ -485,15 +485,27 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     panic!("等不到：{what}");
 }
 
+/// 给真 Agent 用的 `wait_until`：真 Agent 慢，等 300 秒。
+fn wait_until_long(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        if ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!("等不到：{what}");
+}
+
 #[test]
 fn real_hc_six_step_parent_notify_and_label_trimming() {
     let Some(mut g) = RealHc::try_enter() else {
         return;
     };
     // 1. 自建主控 T_master，bus 认领成 r1（测真 hc get 字段解析）
-    assert_eq!(g.bus_json(&["agent", "ls"])[0]["id"], "r1");
+    assert_eq!(g.tbus_json(&["agent", "ls"])[0]["id"], "r1");
     // 2. bus agent create worker（params.start = ["--no-notify"]）
-    let r2 = g.bus_json(&[
+    let r2 = g.tbus_json(&[
         "agent",
         "create",
         "worker",
@@ -522,7 +534,7 @@ fn real_hc_six_step_parent_notify_and_label_trimming() {
         "真 hc ls --json 裁剪掉了 labels"
     );
     // 3. 建任务并派发 → 真 hc send 送达（started: true）→ fake_agent 领取并申报 → bus wait 收结果
-    g.bus_json(&[
+    g.tbus_json(&[
         "task",
         "add",
         "真hc主线",
@@ -531,17 +543,12 @@ fn real_hc_six_step_parent_notify_and_label_trimming() {
         "--to",
         "r2",
     ]);
-    let w = g.bus_json(&["wait", "--timeout", "15"]);
-    assert_eq!(
-        (
-            w["reason"].as_str().unwrap(),
-            w["actions"]["j1"].as_str().unwrap()
-        ),
-        ("news", "ended")
-    );
-    assert_eq!(g.bus_json(&["task", "get", "j1"])["result"], "完成:j1");
+    wait_until("执行方申报完成", || {
+        g.tbus_json(&["task", "get", "j1"])["state"] == "done"
+    });
+    assert_eq!(g.tbus_json(&["task", "get", "j1"])["result"], "完成:j1");
     // 4. bus agent stop 彻底 kill + rm
-    assert_eq!(g.bus_json(&["agent", "stop", "r2"])["state"], "gone");
+    assert_eq!(g.tbus_json(&["agent", "stop", "r2"])["state"], "gone");
     assert_eq!(g.hc_err(&["get", "--json", &t2])["kind"], "not_found");
 }
 
@@ -551,9 +558,9 @@ fn real_hc_deliver_waits_for_working_and_detects_blocked_and_not_started() {
         return;
     };
     // 1. busy-then-idle：真 OSC 7501 working → idle 就绪等待
-    let r_busy = g.bus_json(&["agent", "create", "busy", "--cwd", &g.root_str()]);
+    let r_busy = g.tbus_json(&["agent", "create", "busy", "--cwd", &g.root_str()]);
     g.track(r_busy["runtime_id"].as_str().unwrap());
-    g.bus_json(&[
+    g.tbus_json(&[
         "task",
         "add",
         "等空闲",
@@ -562,17 +569,16 @@ fn real_hc_deliver_waits_for_working_and_detects_blocked_and_not_started() {
         "--to",
         r_busy["id"].as_str().unwrap(),
     ]);
-    assert_eq!(
-        g.bus_json(&["wait", "--timeout", "15"])["actions"]["j1"],
-        "ended"
-    );
+    wait_until("忙碌的实例空闲后领到并做完", || {
+        g.tbus_json(&["task", "get", "j1"])["state"] == "done"
+    });
     // 2. blocked：真 OSC 7501 blocked → 真 hc send 拒送（不带 --force）
-    let r_blk = g.bus_json(&["agent", "create", "blocked", "--cwd", &g.root_str()]);
+    let r_blk = g.tbus_json(&["agent", "create", "blocked", "--cwd", &g.root_str()]);
     let t_blk = g.track(r_blk["runtime_id"].as_str().unwrap());
     wait_until("真 hc 看到 blocked", || {
         g.hc_json(&["get", "--json", &t_blk])["status"]["state"] == "blocked"
     });
-    g.bus_json(&[
+    g.tbus_json(&[
         "task",
         "add",
         "被挡",
@@ -582,15 +588,15 @@ fn real_hc_deliver_waits_for_working_and_detects_blocked_and_not_started() {
         r_blk["id"].as_str().unwrap(),
     ]);
     wait_until("记下送不过去", || {
-        g.bus_json(&["task", "get", "j2"])["delivery_error"].is_string()
+        g.tbus_json(&["task", "get", "j2"])["delivery_error"].is_string()
     });
     // 3. deaf：真 OSC 7501 idle 后不切 working → 真 hc send 回 started: false
-    let r_deaf = g.bus_json(&["agent", "create", "deaf", "--cwd", &g.root_str()]);
+    let r_deaf = g.tbus_json(&["agent", "create", "deaf", "--cwd", &g.root_str()]);
     let t_deaf = g.track(r_deaf["runtime_id"].as_str().unwrap());
     wait_until("真 hc 看到 idle", || {
         g.hc_json(&["get", "--json", &t_deaf])["status"]["state"] == "idle"
     });
-    g.bus_json(&[
+    g.tbus_json(&[
         "task",
         "add",
         "不工作",
@@ -600,7 +606,7 @@ fn real_hc_deliver_waits_for_working_and_detects_blocked_and_not_started() {
         r_deaf["id"].as_str().unwrap(),
     ]);
     wait_until("记下未启动", || {
-        g.bus_json(&["task", "get", "j3"])["delivery_error"].is_string()
+        g.tbus_json(&["task", "get", "j3"])["delivery_error"].is_string()
     });
 }
 
@@ -610,21 +616,21 @@ fn real_hc_events_report_gone_and_restart_reconciles_by_label() {
         return;
     };
     // 1. 终端自己退出 → 真 hc events 触发 gone → 任务变 lost
-    let r2 = g.bus_json(&["agent", "create", "exit_soon", "--cwd", &g.root_str()]);
+    let r2 = g.tbus_json(&["agent", "create", "exit_soon", "--cwd", &g.root_str()]);
     let t2 = g.track(r2["runtime_id"].as_str().unwrap());
-    g.bus_json(&["task", "add", "退出测生死", "--summary", "s", "--to", "r2"]);
+    g.tbus_json(&["task", "add", "退出测生死", "--summary", "s", "--to", "r2"]);
     wait_until("送达", || {
-        g.bus_json(&["task", "get", "j1"])["delivered"] == true
+        g.tbus_json(&["task", "get", "j1"])["delivered"] == true
     });
     std::fs::write(g.agent_dir().join(format!("exit-{t2}")), "").unwrap();
     wait_until("真 hc events 报 lost", || {
-        g.bus_json(&["task", "get", "j1"])["state"] == "lost"
+        g.tbus_json(&["task", "get", "j1"])["state"] == "lost"
     });
     // 2. 活终端熬过总线重启 → 真 hc ls --label 对账找回并继续盯梢
-    let r3 = g.bus_json(&["agent", "create", "master", "--cwd", &g.root_str()]);
+    let r3 = g.tbus_json(&["agent", "create", "master", "--cwd", &g.root_str()]);
     let t3 = g.track(r3["runtime_id"].as_str().unwrap());
-    g.bus_json(&["server", "stop"]);
-    let agents = g.bus_json(&["agent", "ls"]);
+    g.tbus_json(&["server", "stop"]);
+    let agents = g.tbus_json(&["agent", "ls"]);
     assert_eq!(
         (
             agents[0]["state"].as_str().unwrap(),
@@ -634,7 +640,7 @@ fn real_hc_events_report_gone_and_restart_reconciles_by_label() {
     );
     g.hc_json(&["kill", "--json", &t3]);
     wait_until("对账重挂盯梢后 kill 触发 gone", || {
-        g.bus_json(&["agent", "ls"])[2]["state"] == "gone"
+        g.tbus_json(&["agent", "ls"])[2]["state"] == "gone"
     });
 }
 
@@ -670,7 +676,7 @@ fn real_agent_smoke_test() {
         return;
     };
     // 1. 建真实 Agent（smoke 种类）
-    let r2 = g.bus_json(&[
+    let r2 = g.tbus_json(&[
         "agent",
         "create",
         "smoke",
@@ -681,7 +687,7 @@ fn real_agent_smoke_test() {
     ]);
     let t2 = g.track(r2["runtime_id"].as_str().unwrap());
     // 2. 建任务并派发：让真 Agent 干完把结果写回
-    g.bus_json(&[
+    g.tbus_json(&[
         "task",
         "add",
         "冒烟",
@@ -691,16 +697,11 @@ fn real_agent_smoke_test() {
         "r2",
     ]);
     // 3. 等它干完（真 Agent 慢，给 300 秒）
-    let w = g.bus_json(&["wait", "--timeout", "300"]);
-    assert_eq!(
-        (
-            w["reason"].as_str().unwrap(),
-            w["actions"]["j1"].as_str().unwrap()
-        ),
-        ("news", "ended")
-    );
+    wait_until_long("真 Agent 干完", || {
+        g.tbus_json(&["task", "get", "j1"])["state"] == "done"
+    });
     // 4. 取结果：状态要到 done，结果非空（内容是真 Agent 自己写的，只打印不断言）
-    let got = g.bus_json(&["task", "get", "j1"]);
+    let got = g.tbus_json(&["task", "get", "j1"]);
     assert_eq!(got["state"], "done");
     assert!(
         got["result"].as_str().is_some_and(|text| !text.is_empty()),
@@ -709,6 +710,6 @@ fn real_agent_smoke_test() {
     );
     println!("real_agent_smoke：真 Agent 交回的结果：{}", got["result"]);
     // 5. 停 Agent（Drop 再兜底清理登记的终端）
-    assert_eq!(g.bus_json(&["agent", "stop", "r2"])["state"], "gone");
+    assert_eq!(g.tbus_json(&["agent", "stop", "r2"])["state"], "gone");
     assert_eq!(g.hc_err(&["get", "--json", &t2])["kind"], "not_found");
 }

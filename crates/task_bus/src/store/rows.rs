@@ -3,7 +3,7 @@
 use serde_json::Value;
 use sqlx::FromRow;
 
-use crate::model::{Agent, AgentOrigin, AgentState, Error, Id, Task, TaskState};
+use crate::model::{Agent, AgentOrigin, AgentState, Error, Id, Task, TaskState, TaskType};
 
 /// `agents` 表的一行，JSON 字段还是文字。
 #[derive(Debug, FromRow)]
@@ -85,6 +85,12 @@ pub struct TaskRow {
     pub update_time: i64,
     pub ended_time: Option<i64>,
     pub collected_time: Option<i64>,
+    #[sqlx(rename = "type")]
+    pub task_type: TaskType,
+    pub silent_timeout: Option<i64>,
+    pub result_notified_time: Option<i64>,
+    pub silent_checked_time: Option<i64>,
+    pub notes_notified_time: Option<i64>,
 }
 
 impl TryFrom<TaskRow> for Task {
@@ -111,6 +117,11 @@ impl TryFrom<TaskRow> for Task {
             update_time: row.update_time,
             ended_time: row.ended_time,
             collected_time: row.collected_time,
+            task_type: row.task_type,
+            silent_timeout: row.silent_timeout,
+            result_notified_time: row.result_notified_time,
+            silent_checked_time: row.silent_checked_time,
+            notes_notified_time: row.notes_notified_time,
         })
     }
 }
@@ -135,6 +146,11 @@ impl From<&Task> for TaskRow {
             update_time: task.update_time,
             ended_time: task.ended_time,
             collected_time: task.collected_time,
+            task_type: task.task_type,
+            silent_timeout: task.silent_timeout,
+            result_notified_time: task.result_notified_time,
+            silent_checked_time: task.silent_checked_time,
+            notes_notified_time: task.notes_notified_time,
         }
     }
 }

@@ -1,5 +1,5 @@
-//! 端到端测试的公共夹具：一个隔离的 [`Session`]，里面跑真的 `bus` 二进制和
-//! 假插件进程。根目录在临时目录里，`bus` 跑在只有四个变量（`PATH`、`HOME`、
+//! 端到端测试的公共夹具：一个隔离的 [`Session`]，里面跑真的 `tbus` 二进制和
+//! 假插件进程。根目录在临时目录里，`tbus` 跑在只有四个变量（`PATH`、`HOME`、
 //! `TASK_BUS_HOME`、`FAKE_PLUGIN_DIR`）的干净环境里。
 
 use std::collections::BTreeMap;
@@ -14,10 +14,10 @@ use tempfile::TempDir;
 
 use task_bus::paths::Paths;
 
-/// cargo 编出来的 `bus` 二进制，挂在测试目标的环境里。
-const BUS_EXE: &str = env!("CARGO_BIN_EXE_bus");
+/// cargo 编出来的 `tbus` 二进制，挂在测试目标的环境里。
+const TBUS_EXE: &str = env!("CARGO_BIN_EXE_tbus");
 
-/// 一把 `bus` 的运行结果。
+/// 一把 `tbus` 的运行结果。
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: String,
@@ -52,6 +52,8 @@ impl Session {
         env.insert("HOME".into(), home.display().to_string());
         env.insert("TASK_BUS_HOME".into(), home.display().to_string());
         env.insert("FAKE_PLUGIN_DIR".into(), fake.display().to_string());
+        // 通知循环的间隔调小：静默提醒按时间到，缺省 10 秒的节拍测试等不起。
+        env.insert("TBUS_NOTIFY_TICK_MS".into(), "100".into());
         Session { root, env }
     }
 
@@ -74,28 +76,28 @@ impl Session {
         std::fs::write(self.root().join("home/config/config.toml"), text).expect("写配置");
     }
 
-    /// 跑一把 `bus`，喂它 stdin。
-    pub fn bus(&self, args: &[&str]) -> Output {
-        self.bus_in(args, b"")
+    /// 跑一把 `tbus`，喂它 stdin。
+    pub fn tbus(&self, args: &[&str]) -> Output {
+        self.tbus_in(args, b"")
     }
 
-    /// 跑一把 `bus`，喂它 stdin。
-    pub fn bus_in(&self, args: &[&str], stdin: &[u8]) -> Output {
-        run_bus(&self.env, args, stdin)
+    /// 跑一把 `tbus`，喂它 stdin。
+    pub fn tbus_in(&self, args: &[&str], stdin: &[u8]) -> Output {
+        run_tbus(&self.env, args, stdin)
     }
 
-    /// 以指定的终端身份跑一把 `bus`：不动 `Session` 自己的环境，
+    /// 以指定的终端身份跑一把 `tbus`：不动 `Session` 自己的环境，
     /// 其他线程可以同时用 `Session`。
-    pub fn bus_as(&self, terminal: Option<&str>, args: &[&str]) -> Output {
+    pub fn tbus_as(&self, terminal: Option<&str>, args: &[&str]) -> Output {
         let mut env = self.env.clone();
         match terminal {
             Some(id) => env.insert("HC_TERMINAL_ID".into(), id.into()),
             None => env.remove("HC_TERMINAL_ID"),
         };
-        run_bus(&env, args, b"")
+        run_tbus(&env, args, b"")
     }
 
-    /// 跑 `bus`，断言成功，解析标准输出。参数里没带 `--json` 就补一个，
+    /// 跑 `tbus`，断言成功，解析标准输出。参数里没带 `--json` 就补一个，
     /// 靠它拿到机器输出。
     pub fn json(&self, args: &[&str]) -> Value {
         let args: Vec<&str> = if args.contains(&"--json") {
@@ -103,39 +105,39 @@ impl Session {
         } else {
             [args, &["--json"]].concat()
         };
-        let output = self.bus(&args);
+        let output = self.tbus(&args);
         assert!(
             output.status.success(),
-            "`bus {}` 应该成功，却失败了：{}",
+            "`tbus {}` 应该成功，却失败了：{}",
             args.join(" "),
             output.stderr
         );
         parse_json(&args, &output.stdout)
     }
 
-    /// 以指定的终端身份跑 `bus`，断言成功，解析标准输出。
+    /// 以指定的终端身份跑 `tbus`，断言成功，解析标准输出。
     pub fn json_as(&self, terminal: Option<&str>, args: &[&str]) -> Value {
         let args: Vec<&str> = if args.contains(&"--json") {
             args.to_vec()
         } else {
             [args, &["--json"]].concat()
         };
-        let output = self.bus_as(terminal, &args);
+        let output = self.tbus_as(terminal, &args);
         assert!(
             output.status.success(),
-            "`bus {}` 应该成功，却失败了：{}",
+            "`tbus {}` 应该成功，却失败了：{}",
             args.join(" "),
             output.stderr
         );
         parse_json(&args, &output.stdout)
     }
 
-    /// 跑 `bus`，断言失败，返回退出码和 stderr 里的 `error` 对象。
+    /// 跑 `tbus`，断言失败，返回退出码和 stderr 里的 `error` 对象。
     pub fn err(&self, args: &[&str]) -> (i32, Value) {
-        let output = self.bus(args);
+        let output = self.tbus(args);
         assert!(
             !output.status.success(),
-            "`bus {}` 应该失败，却成功了：{}",
+            "`tbus {}` 应该失败，却成功了：{}",
             args.join(" "),
             output.stdout
         );
@@ -145,12 +147,12 @@ impl Session {
         )
     }
 
-    /// 以指定的终端身份跑 `bus`，断言失败，返回退出码和 stderr 里的 `error` 对象。
+    /// 以指定的终端身份跑 `tbus`，断言失败，返回退出码和 stderr 里的 `error` 对象。
     pub fn err_as(&self, terminal: Option<&str>, args: &[&str]) -> (i32, Value) {
-        let output = self.bus_as(terminal, args);
+        let output = self.tbus_as(terminal, args);
         assert!(
             !output.status.success(),
-            "`bus {}` 应该失败，却成功了：{}",
+            "`tbus {}` 应该失败，却成功了：{}",
             args.join(" "),
             output.stdout
         );
@@ -168,7 +170,7 @@ impl Session {
         };
     }
 
-    /// 往 `bus` 的环境里加一个变量。
+    /// 往 `tbus` 的环境里加一个变量。
     pub fn set_env(&mut self, key: &str, value: &str) {
         self.env.insert(key.into(), value.into());
     }
@@ -194,10 +196,10 @@ impl Session {
     }
 }
 
-/// 在给定的环境里跑一把 `bus`：干净的环境、管道化的输出；stdin 非空就接
+/// 在给定的环境里跑一把 `tbus`：干净的环境、管道化的输出；stdin 非空就接
 /// 管道喂进去。
-fn run_bus(env: &BTreeMap<String, String>, args: &[&str], stdin: &[u8]) -> Output {
-    let mut command = Command::new(BUS_EXE);
+fn run_tbus(env: &BTreeMap<String, String>, args: &[&str], stdin: &[u8]) -> Output {
+    let mut command = Command::new(TBUS_EXE);
     command.args(args).env_clear().envs(env);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin.is_empty() {
@@ -226,7 +228,7 @@ fn run_bus(env: &BTreeMap<String, String>, args: &[&str], stdin: &[u8]) -> Outpu
 fn parse_json(args: &[&str], stdout: &str) -> Value {
     serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
         panic!(
-            "`bus {}` 的 stdout 不是 JSON（{error}）：{:?}",
+            "`tbus {}` 的 stdout 不是 JSON（{error}）：{:?}",
             args.join(" "),
             stdout
         )
@@ -236,7 +238,7 @@ fn parse_json(args: &[&str], stdout: &str) -> Value {
 /// 失败输出的 stderr 解出 `error` 对象。
 pub fn parse_error(stderr: &str) -> Value {
     let value: Value = serde_json::from_str(stderr.trim())
-        .unwrap_or_else(|error| panic!("`bus` 的 stderr 不是 JSON（{error}）：{stderr:?}"));
+        .unwrap_or_else(|error| panic!("`tbus` 的 stderr 不是 JSON（{error}）：{stderr:?}"));
     value["error"].clone()
 }
 
@@ -258,6 +260,21 @@ pub fn deliver_count(s: &Session) -> usize {
     delivered(s).len()
 }
 
+/// 送给某个实例（`r1` 这样的地址）的全部通知。
+pub fn delivered_to(s: &Session, instance: &str) -> Vec<Value> {
+    delivered(s)
+        .into_iter()
+        .filter(|d| d["instance"] == instance)
+        .collect()
+}
+
+/// 某个实例收到的通知里，有没有一条正文包含 `text`。
+pub fn got(s: &Session, instance: &str, text: &str) -> bool {
+    delivered_to(s, instance)
+        .iter()
+        .any(|d| d["text"].as_str().is_some_and(|t| t.contains(text)))
+}
+
 /// 假插件 `starts.jsonl` 里记下的每一次拉起，按行解析。
 pub fn starts(s: &Session) -> Vec<Value> {
     s.read("starts.jsonl")
@@ -271,7 +288,7 @@ pub fn starts(s: &Session) -> Vec<Value> {
 }
 
 /// 写好配置，把 `t1` 和 `t2` 写进名单，以 `t1` 的身份建一个执行 Agent
-/// （`bus agent create echo --cwd /repo --name worker`），返回它的编号和
+/// （`tbus agent create echo --cwd /repo --name worker`），返回它的编号和
 /// 运行时 ID（`"r2"`、`"t2"`）；之后 `s` 的身份留在 `t1`。
 pub fn master_and_worker(s: &mut Session, mode: &str) -> (String, String) {
     s.config(mode);
@@ -342,7 +359,7 @@ pub fn split_family(s: &mut Session) -> (String, String) {
 impl Drop for Session {
     fn drop(&mut self) {
         // 让常驻进程收摊（不成功也不管），等套接字消失再删目录，最多等 5 秒。
-        let _ = self.bus(&["server", "stop"]);
+        let _ = self.tbus(&["server", "stop"]);
         let socket = self.paths().socket;
         for _ in 0..50 {
             if !socket.exists() {
@@ -369,4 +386,50 @@ pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
         sleep(Duration::from_millis(100));
     }
     panic!("等不到：{what}");
+}
+
+/// 把一条任务的上报时间往前挪 `minutes` 分钟：直接改账本的事件，
+/// 模拟「很久没有上报」。静默只能靠等，测试等不起，只好造数据。
+pub fn backdate_reports(s: &Session, task: &str, minutes: i64) {
+    let id = task_bus::model::parse_task_addr(task).expect("任务地址");
+    let at = task_bus::model::now_ms() - minutes * 60_000;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("建运行时");
+    rt.block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", s.paths().db.display()))
+            .await
+            .expect("连账本");
+        let done = sqlx::query("UPDATE task_events SET create_time = ?1 WHERE task_id = ?2")
+            .bind(at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("改上报时间");
+        assert!(done.rows_affected() > 0, "要在账本里改到 {task} 的事件");
+        pool.close().await;
+    });
+}
+
+/// 读一条任务的 `silent_checked_time`：静默到期这一期处理过没有。
+pub fn silent_checked_at(s: &Session, task: &str) -> Option<i64> {
+    let id = task_bus::model::parse_task_addr(task).expect("任务地址");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("建运行时");
+    rt.block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", s.paths().db.display()))
+            .await
+            .expect("连账本");
+        let row: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT silent_checked_time FROM tasks WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .expect("读检查时间");
+        pool.close().await;
+        row.expect("任务在账上")
+    })
 }

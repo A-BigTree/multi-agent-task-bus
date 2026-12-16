@@ -1,4 +1,4 @@
-//! `bus-plugin-herdr`：herdr 运行时的插件。
+//! `tbus-plugin-herdr`：herdr 运行时的插件。
 //!
 //! 入口是 [`run`]：从标准输入一行一条读总线的请求，每条请求起一个
 //! tokio 任务处理，回复序列化成一行 JSON、经通道交给一个单独的写任务

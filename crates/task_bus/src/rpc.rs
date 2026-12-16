@@ -76,7 +76,7 @@ impl RpcError {
         }
     }
 
-    /// `bus` 的进程退出码，只由 `kind` 决定。
+    /// `tbus` 的进程退出码，只由 `kind` 决定。
     pub fn exit_code(&self) -> i32 {
         match self.kind.as_str() {
             "usage" => 2,
@@ -90,6 +90,7 @@ impl RpcError {
             | "held"
             | "gone"
             | "not_open"
+            | "prereqs_pending"
             | "ambiguous_runtime"
             | "not_claimable" => 9,
             _ => 1,
@@ -233,6 +234,7 @@ mod tests {
             ("state_conflict", 9),
             ("children_pending", 9),
             ("held", 9),
+            ("prereqs_pending", 9),
             ("internal", 1),
             ("other", 1),
         ] {
@@ -247,17 +249,17 @@ mod tests {
             Err(RpcError::new(
                 "not_found",
                 "no task j9",
-                "see `bus task ls`",
+                "see `tbus task ls`",
             )),
         );
         assert_eq!(
             reply,
             json!({"jsonrpc":"2.0","id":7,
-            "error":{"code":-32000,"message":"no task j9","data":{"kind":"not_found","hint":"see `bus task ls`"}}})
+            "error":{"code":-32000,"message":"no task j9","data":{"kind":"not_found","hint":"see `tbus task ls`"}}})
         );
         assert_eq!(
             RpcError::from_json(&reply["error"]).hint,
-            "see `bus task ls`"
+            "see `tbus task ls`"
         );
     }
 

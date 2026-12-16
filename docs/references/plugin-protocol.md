@@ -39,7 +39,7 @@
 
 ## `start`
 
-总线让插件拉起一个 Agent。`params.env` 是调用方环境里各插件声明的变量，原样交给插件，插件要用哪个自己挑。`cwd` 必须有，由主控指定。回答可以带 `extra`，是插件自己定义的扩展信息，总线不解读，原样记进 Agent 记录。
+总线让插件拉起一个 Agent。`params.env` 是调用方环境里各插件声明的变量，原样交给插件，插件要用哪个自己挑。`cwd` 必须有，由主控指定。`args` 是创建 Agent 时调用方给的参数，插件把它接在种类命令的后面再拉起；没给就只用种类自己的命令。回答可以带 `extra`，是插件自己定义的扩展信息，总线不解读，原样记进 Agent 记录。
 
 | 字段 | 说明 |
 |---|---|
@@ -48,10 +48,11 @@
 | `params.name` | 给人看的名字 |
 | `params.cwd` | 工作目录 |
 | `params.env` | 调用方环境里各插件声明的变量 |
+| `params.args` | 创建时给的参数，接在种类命令后面；可省 |
 | `ok.extra` | 插件自己定义的扩展信息，可省；总线原样记进 Agent 记录 |
 
 ```json
-{"id":2,"method":"start","params":{"instance":"r2","kind":"mf-glm","name":"reviewer","cwd":"/repo","env":{"HC_TERMINAL_ID":"t8m"}}}
+{"id":2,"method":"start","params":{"instance":"r2","kind":"mf-glm","name":"reviewer","cwd":"/repo","args":["-m","glm-5.4"],"env":{"HC_TERMINAL_ID":"t8m"}}}
 {"id":2,"ok":{"runtime_id":"t8q","extra":{"tool":"mf","command":"mf -m glm-5.4","params":{"start":["--no-notify"]}}}}
 ```
 
@@ -60,7 +61,7 @@
 总线给实例送正文：任务通知或者附注通知都是这一条。
 
 ```json
-{"id":3,"method":"deliver","params":{"instance":"r2","runtime_id":"t8q","text":"[bus] 新任务 j1：…\n运行 bus task next 领取全文。"}}
+{"id":3,"method":"deliver","params":{"instance":"r2","runtime_id":"t8q","text":"[tbus] 新任务 j1：…\n运行 tbus task next 领取全文。"}}
 {"id":3,"error":{"kind":"blocked","message":"这个 Agent 正在等人处理权限，送不进去","hint":"hc read t8q"}}
 ```
 
@@ -108,7 +109,7 @@
 
 - `hello` 里两边各报一个协议版本。插件报的版本不是总线认的那个，握手就算失败：插件标成不可用，这次启动不再重试。
 - 握手（发 `hello` 到收到回答）以 10 秒为限，超时插件标成不可用，进程留着不杀，但总线不再用它。
-- 握手之后的每次调用以 120 秒为限；环境变量 `BUS_PLUGIN_TIMEOUT_MS` 可以在常驻进程启动时把这个毫秒数改小。超时的调用回「不可用」，插件晚到的回答按没有主的消息丢掉。
+- 握手之后的每次调用以 120 秒为限；环境变量 `TBUS_PLUGIN_TIMEOUT_MS` 可以在常驻进程启动时把这个毫秒数改小。超时的调用回「不可用」，插件晚到的回答按没有主的消息丢掉。
 - 插件晚到的回复、没人等的 `id`、同一条回复发两次，总线都只记一条日志，不影响别的调用，也不会断开连接。
 
 ## 纸面检验

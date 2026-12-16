@@ -2,6 +2,9 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::thread::sleep;
+use std::time::Duration;
 
 #[test]
 fn the_first_command_starts_the_daemon_and_stop_ends_it() {
@@ -14,9 +17,9 @@ fn the_first_command_starts_the_daemon_and_stop_ends_it() {
         first["plugins"],
         json!([{"name": "fake", "state": "ready"}])
     );
-    assert!(s.root().join("home/logs/bus.log").exists());
+    assert!(s.root().join("home/logs/tbus.log").exists());
     s.json(&["server", "stop"]);
-    assert!(!s.root().join("home/run/bus.sock").exists());
+    assert!(!s.root().join("home/run/tbus.sock").exists());
 }
 
 #[test]
@@ -24,7 +27,7 @@ fn a_second_daemon_on_the_same_root_leaves_at_once() {
     let s = Session::new();
     s.config("ok");
     let pid = s.json(&["server", "status"])["pid"].as_u64().unwrap();
-    assert!(s.bus(&["serve"]).status.success());
+    assert!(s.tbus(&["serve"]).status.success());
     assert_eq!(s.json(&["server", "status"])["pid"].as_u64().unwrap(), pid);
 }
 
@@ -50,7 +53,7 @@ fn a_broken_config_is_reported_by_the_first_command() {
 fn usage_errors_are_json_on_stderr_with_exit_code_2() {
     let s = Session::new();
     s.config("ok");
-    let out = s.bus(&["server", "bogus"]);
+    let out = s.tbus(&["server", "bogus"]);
     assert_eq!(out.status.code(), Some(2));
     let err: Value = serde_json::from_slice(out.stderr.as_bytes()).unwrap();
     assert_eq!(err["error"]["kind"], "usage");
@@ -61,23 +64,23 @@ fn schema_matches_the_committed_file() {
     let s = Session::new();
     s.config("ok");
     let live = s.json(&["schema"]);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/schema/bus.openrpc.json");
-    if std::env::var_os("BUS_UPDATE_SCHEMA").is_some() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/schema/tbus.openrpc.json");
+    if std::env::var_os("TBUS_UPDATE_SCHEMA").is_some() {
         std::fs::write(path, serde_json::to_string_pretty(&live).unwrap()).unwrap();
     }
     assert_eq!(
         live,
         serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
-        "接口变了：跑 BUS_UPDATE_SCHEMA=1 cargo test --workspace 更新签出来的文件"
+        "接口变了：跑 TBUS_UPDATE_SCHEMA=1 cargo test --workspace 更新签出来的文件"
     );
 }
 
 #[test]
 fn the_skill_flag_prints_the_manual_without_starting_anything() {
     let s = Session::new();
-    let out = s.bus(&["--skill"]);
-    assert!(String::from_utf8_lossy(out.stdout.as_bytes()).starts_with("# bus"));
-    assert!(!s.root().join("home/run/bus.sock").exists());
+    let out = s.tbus(&["--skill"]);
+    assert!(String::from_utf8_lossy(out.stdout.as_bytes()).starts_with("# tbus"));
+    assert!(!s.root().join("home/run/tbus.sock").exists());
 }
 
 #[test]
@@ -150,7 +153,7 @@ fn a_config_declared_variable_is_checked_before_the_handshake() {
     );
     s.as_terminal(None);
     assert!(
-        s.bus(&["agent", "ls"]).status.success(),
+        s.tbus(&["agent", "ls"]).status.success(),
         "没有这个变量的调用方照常是操作者"
     );
 }
@@ -221,6 +224,194 @@ fn a_failed_launch_leaves_a_gone_record_and_returns_the_plugin_error() {
 }
 
 #[test]
+fn a_requirement_names_its_scheduler_and_subtasks_belong_to_it() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    // 操作者不能自己当调度 Agent。
+    s.as_terminal(None);
+    assert_eq!(
+        s.err(&[
+            "req",
+            "init",
+            "需求甲",
+            "--summary",
+            "s",
+            "--scheduler",
+            "self"
+        ])
+        .1["kind"],
+        "usage"
+    );
+    // 调用方自己当调度 Agent：需求建出来就是进行中。
+    s.as_terminal(Some("t1"));
+    let opened = s.json(&[
+        "req",
+        "init",
+        "需求甲",
+        "--summary",
+        "做甲",
+        "--scheduler",
+        "self",
+    ]);
+    assert_eq!(
+        (
+            opened["task"]["id"].as_str().unwrap(),
+            opened["task"]["state"].as_str().unwrap(),
+            opened["task"]["type"].as_str().unwrap(),
+            opened["scheduler"]["id"].as_str().unwrap(),
+        ),
+        ("j1", "running", "req", "r1")
+    );
+    // 挂在需求下的任务能查到所属需求和调度 Agent。
+    let child = s.json(&[
+        "task",
+        "add",
+        "子任务",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    assert_eq!(
+        (child["requirement"].as_str(), child["scheduler"].as_str()),
+        (Some("j1"), Some("r1"))
+    );
+    assert_eq!(child["type"], "task");
+    // 派给已有 Agent 的需求：排队中，领取之前没有调度 Agent。
+    let queued = s.json(&[
+        "req",
+        "init",
+        "需求乙",
+        "--summary",
+        "s",
+        "--scheduler",
+        &r2,
+    ]);
+    assert_eq!(queued["task"]["state"], "queued");
+    assert_eq!(s.json(&["task", "get", "j3"])["scheduler"], Value::Null);
+    assert_eq!(
+        s.json(&["task", "get", "j3"])["requirement"],
+        "j3",
+        "需求属于它自己"
+    );
+    // 新拉一个当调度 Agent：--cwd 必须给；给了就先建 Agent 再派，--arg 原样带过去。
+    assert_eq!(
+        s.err(&[
+            "req",
+            "init",
+            "需求丙",
+            "--summary",
+            "s",
+            "--scheduler",
+            "echo"
+        ])
+        .1["kind"],
+        "usage"
+    );
+    let made = s.json(&[
+        "req",
+        "init",
+        "需求丙",
+        "--summary",
+        "s",
+        "--scheduler",
+        "echo",
+        "--cwd",
+        "/repo",
+        "--arg",
+        "x",
+    ]);
+    assert_eq!(made["scheduler"]["origin"], "created");
+    assert_eq!(made["task"]["assignee"], made["scheduler"]["id"]);
+    assert_eq!(starts(&s).last().unwrap()["args"], json!(["x"]));
+    // 列需求：每条带后代的计数。
+    let listed = s.json(&["req", "ls", "--json"]);
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["j1", "j3", "j4"]);
+    assert_eq!(
+        listed[0]["counts"],
+        json!({"total": 1, "open": 1, "done": 0, "failed": 0, "lost": 0, "cancelled": 0})
+    );
+    assert_eq!(listed[0]["scheduler"], "r1");
+    assert_eq!(listed[1]["scheduler"], Value::Null);
+}
+
+#[test]
+fn a_dashboard_can_query_the_ledger_over_the_socket_without_a_hello() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&[
+        "task",
+        "add",
+        "一",
+        "--summary",
+        "s",
+        "--to",
+        &r2,
+        "--silent-timeout",
+        "20",
+    ]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "note", "j1", "进度"]);
+    s.json(&["task", "add", "二", "--summary", "s"]);
+    let run = |request: &str| -> Value {
+        let mut stream = std::os::unix::net::UnixStream::connect(s.paths().socket).unwrap();
+        stream.write_all(format!("{request}\n").as_bytes()).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut line)
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let listed = run(r#"{"jsonrpc":"2.0","id":1,"method":"task.list","params":{"all":true}}"#);
+    let tasks = listed["result"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "看板是操作者，看得到整本账");
+    assert_eq!(
+        (
+            tasks[0]["type"].as_str().unwrap(),
+            tasks[0]["assignee"].as_str().unwrap(),
+            tasks[0]["state"].as_str().unwrap(),
+            tasks[0]["notes"].as_u64().unwrap(),
+            tasks[0]["silent_timeout"].as_u64().unwrap(),
+            tasks[1]["silent_timeout"].clone(),
+            tasks[1]["notes"].as_u64().unwrap()
+        ),
+        ("task", "r2", "running", 1, 20, Value::Null, 0)
+    );
+    assert!(tasks[0]["create_time"].as_i64().unwrap() > 0);
+    assert!(tasks[0]["ended_time"].is_null());
+    let filtered = run(
+        r#"{"jsonrpc":"2.0","id":2,"method":"task.list","params":{"states":["running"],"assignee":"r2"}}"#,
+    );
+    assert_eq!(
+        filtered["result"].as_array().map(|a| a.len()),
+        Some(1),
+        "按状态和执行方筛选：{filtered}"
+    );
+    let filtered =
+        run(r#"{"jsonrpc":"2.0","id":3,"method":"task.list","params":{"states":["ready"]}}"#);
+    assert_eq!(filtered["result"][0]["title"], "二");
+    let filtered = run(r#"{"jsonrpc":"2.0","id":4,"method":"task.list","params":{"req":"j9"}}"#);
+    assert_eq!(filtered["error"]["data"]["kind"], "not_found", "{filtered}");
+    let filtered =
+        run(r#"{"jsonrpc":"2.0","id":5,"method":"task.list","params":{"states":["bogus"]}}"#);
+    assert_eq!(
+        filtered["error"]["data"]["kind"], "invalid_params",
+        "{filtered}"
+    );
+}
+
+#[test]
 fn stopping_an_agent_tells_the_plugin() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");
@@ -240,7 +431,7 @@ fn a_launch_in_progress_can_be_abandoned_by_stopping() {
     let (_r2, _) = master_and_worker(&mut s, "slow-start");
     let (created, stopped) = std::thread::scope(|scope| {
         let creating =
-            scope.spawn(|| s.bus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
+            scope.spawn(|| s.tbus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
         wait_until("r3 拉起中", || {
             s.json(&["agent", "ls", "--json"])
                 .as_array()
@@ -281,7 +472,7 @@ fn a_launch_abandoned_before_its_start_replies_reports_gone() {
     let (_r2, _) = master_and_worker(&mut s, "slow-start-late");
     let created = std::thread::scope(|scope| {
         let creating =
-            scope.spawn(|| s.bus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
+            scope.spawn(|| s.tbus(&["agent", "create", "echo", "--cwd", "/repo", "--json"]));
         wait_until("r3 拉起中", || {
             s.json(&["agent", "ls", "--json"])
                 .as_array()
@@ -345,9 +536,11 @@ fn a_task_is_created_ready_and_named_by_its_address() {
     assert_eq!(
         j,
         json!({"id":"j1","title":"写接口","summary":"补增删改查的 REST 接口","state":"ready","parent":null,
-        "after":[],"owner":"r1","assignee":null,"attempt":1,"delivered":false,"delivery_error":null,"ended":false,"collected":false})
+        "after":[],"owner":"r1","assignee":null,"attempt":1,"delivered":false,"delivery_error":null,"ended":false,"collected":false,
+        "type":"task","requirement":null,"scheduler":null,
+        "create_time":j["create_time"],"update_time":j["update_time"],"ended_time":null,"notes":0,"silent_timeout":null})
     );
-    let out = s.bus(&["task", "add", "写测试", "--summary", "给接口补测试"]);
+    let out = s.tbus(&["task", "add", "写测试", "--summary", "给接口补测试"]);
     assert_eq!(
         String::from_utf8_lossy(out.stdout.as_bytes()),
         "j2 可派：写测试\n"
@@ -378,7 +571,7 @@ fn the_full_text_comes_from_a_file_or_stdin() {
     master_and_worker(&mut s, "ok");
     let path = s.root().join("task.md");
     std::fs::write(&path, "# 全文\n第一行\n").unwrap();
-    let out = s.bus_in(
+    let out = s.tbus_in(
         &[
             "task",
             "add",
@@ -391,7 +584,7 @@ fn the_full_text_comes_from_a_file_or_stdin() {
         b"",
     );
     assert!(out.status.success());
-    s.bus_in(
+    s.tbus_in(
         &[
             "task",
             "add",
@@ -466,7 +659,7 @@ fn add_with_to_dispatches_and_delivers_the_notice() {
     assert_eq!(
         delivered(&s)[0],
         json!({"instance":"r2","text":
-        "[bus] 新任务 j1「写接口」：给订单模块补齐增删改查的 REST 接口。\n运行 bus task next 领取全文。"})
+        "[tbus] 新任务 j1「写接口」：给订单模块补齐增删改查的 REST 接口。\n运行 tbus task next 领取全文。"})
     );
     assert_eq!(s.json(&["task", "get", "j1"])["delivered"], true);
 }
@@ -480,7 +673,7 @@ fn a_notice_with_quotes_newlines_and_emoji_survives_the_round_trip() {
     wait_until("通知送达", || deliver_count(&s) == 1);
     assert_eq!(
         delivered(&s)[0]["text"],
-        format!("[bus] 新任务 j1「标题」：{summary}。\n运行 bus task next 领取全文。")
+        format!("[tbus] 新任务 j1「标题」：{summary}。\n运行 tbus task next 领取全文。")
     );
 }
 
@@ -567,7 +760,7 @@ fn cancel_lists_and_get_speak_in_addresses() {
         "结束了的不能再取消"
     );
     assert!(
-        s.bus(&["task", "ls"]).stdout.starts_with("j1"),
+        s.tbus(&["task", "ls"]).stdout.starts_with("j1"),
         "给人看的输出从编号开始"
     );
 }
@@ -585,7 +778,7 @@ fn next_claims_the_lowest_queued_task_and_says_how_to_report() {
         "--to",
         &r2,
     ]);
-    let out = s.bus_as(Some("t2"), &["task", "next"]);
+    let out = s.tbus_as(Some("t2"), &["task", "next"]);
     let text = String::from_utf8_lossy(out.stdout.as_bytes());
     for want in [
         "j1  写接口",
@@ -593,7 +786,7 @@ fn next_claims_the_lowest_queued_task_and_says_how_to_report() {
         "状态：进行中",
         "--- 全文 ---",
         "--- 怎么申报 ---",
-        "bus task report j1 done --result-file <文件>",
+        "tbus task report j1 done --result-file <文件>",
     ] {
         assert!(text.contains(want), "输出里缺 {want}：\n{text}");
     }
@@ -614,7 +807,7 @@ fn next_takes_tasks_in_order_and_then_says_none() {
         s.json_as(Some("t2"), &["task", "next", "--json"])["id"],
         "j2"
     );
-    let none = s.bus_as(Some("t2"), &["task", "next"]);
+    let none = s.tbus_as(Some("t2"), &["task", "next"]);
     assert!(none.status.success() && none.stdout.contains("没有"));
     assert!(s.json_as(Some("t2"), &["task", "next", "--json"]).is_null());
     assert_eq!(
@@ -643,8 +836,13 @@ fn a_busy_instance_gets_one_notice_at_a_time() {
         )["state"],
         "done"
     );
-    wait_until("第二条通知", || deliver_count(&s) == 2);
-    assert!(delivered(&s)[1]["text"].as_str().unwrap().contains("j2"));
+    wait_until("第二条通知", || delivered_to(&s, "r2").len() == 2);
+    assert!(
+        delivered_to(&s, "r2")[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("j2")
+    );
 }
 
 #[test]
@@ -703,7 +901,7 @@ fn blocked_then_answered_then_resumed() {
     wait_until("附注通知", || deliver_count(&s) == 2);
     assert_eq!(
         delivered(&s)[1]["text"],
-        "[bus] j1 有新附注。运行 bus task notes j1 查看。"
+        "[tbus] j1 有新附注。运行 tbus task notes j1 查看。"
     );
     assert_eq!(
         s.json_as(Some("t2"), &["task", "notes", "j1"])[1]["text"],
@@ -771,7 +969,7 @@ fn a_parent_cannot_finish_over_unfinished_children() {
     ]);
     s.json_as(Some("t3"), &["task", "next"]);
     let (_code, err) = {
-        let out = s.bus_as(Some("t3"), &["task", "report", "j1", "done", "--json"]);
+        let out = s.tbus_as(Some("t3"), &["task", "report", "j1", "done", "--json"]);
         assert_eq!(out.status.code(), Some(9));
         (
             9,
@@ -855,6 +1053,136 @@ fn a_task_becomes_ready_when_its_prerequisite_is_done() {
     s.json_as(Some("t2"), &["task", "next"]);
     s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
     assert_eq!(s.json(&["task", "get", "j2"])["state"], "ready");
+}
+
+#[test]
+fn a_task_dispatched_ahead_of_its_prerequisite_is_delivered_once_it_is_done() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    let j2 = s.json(&[
+        "task",
+        "add",
+        "二",
+        "--summary",
+        "s2",
+        "--after",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    assert_eq!(
+        (
+            j2["state"].as_str().unwrap(),
+            j2["assignee"].as_str().unwrap()
+        ),
+        ("queued", "r2"),
+        "派出去就记成排队中，只有送达等前置"
+    );
+    assert_eq!(j2["after"], json!(["j1"]));
+    sleep(Duration::from_millis(600));
+    assert_eq!(deliver_count(&s), 0, "前置没做完，不送");
+    s.json(&["task", "dispatch", "j1", "--to", &r2]);
+    wait_until("j1 送达", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
+    wait_until("前置齐了，j2 自动送来", || {
+        delivered_to(&s, "r2")
+            .iter()
+            .any(|d| d["text"].as_str().is_some_and(|t| t.contains("j2")))
+    });
+    assert_eq!(s.json(&["task", "get", "j2"])["delivered"], true);
+}
+
+#[test]
+fn a_worker_cannot_start_a_task_that_still_waits_for_its_prerequisite() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1"]);
+    s.json(&[
+        "task",
+        "add",
+        "二",
+        "--summary",
+        "s2",
+        "--after",
+        "j1",
+        "--to",
+        &r2,
+    ]);
+    let (code, error) = s.err_as(Some("t2"), &["task", "report", "j2", "running"]);
+    assert_eq!(
+        (code, error["kind"].as_str().unwrap()),
+        (9, "prereqs_pending"),
+        "提前派出去的任务不能越过前置开始干"
+    );
+    assert_eq!(s.json(&["task", "get", "j2"])["state"], "queued");
+}
+
+#[test]
+fn a_quiet_worker_whose_instance_is_still_alive_is_not_reported() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    backdate_reports(&s, "j1", 90);
+    sleep(Duration::from_millis(800));
+    assert!(
+        delivered_to(&s, "r1").is_empty(),
+        "探活说实例还在，就算 90 分钟没上报也不惊动上级"
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "running");
+}
+
+#[test]
+fn a_quiet_worker_whose_instance_is_gone_is_marked_lost() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    // 插件不知道实例没了（没发 gone），只有探活能看出来。
+    std::fs::write(s.fake_dir().join("stopped"), "r2\n").unwrap();
+    backdate_reports(&s, "j1", 90);
+    wait_until("探活发现实例不在了", || {
+        s.json(&["task", "get", "j1"])["state"] == "lost"
+    });
+    wait_until("上级收到结束通知", || got(&s, "r1", "j1「一」丢失"));
+}
+
+#[test]
+fn a_quiet_worker_that_cannot_be_probed_is_reported_to_its_superior() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "bad-probe");
+    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    assert_eq!(
+        s.json(&["task", "get", "j1"])["state"],
+        "running",
+        "先领到手"
+    );
+    backdate_reports(&s, "j1", 90);
+    wait_until("探不出死活才提醒上级", || {
+        got(&s, "r1", "查不到执行者 r2 的实例状态")
+    });
+}
+
+#[test]
+fn a_quiet_worker_with_nobody_to_tell_still_records_the_check() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "bad-probe");
+    // 操作者直接建的任务：上级就是操作者，探不出死活也没处说。
+    s.json_as(None, &["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    wait_until("第一条通知", || deliver_count(&s) == 1);
+    s.json_as(Some("t2"), &["task", "next"]);
+    backdate_reports(&s, "j1", 90);
+    wait_until("这一期照样记一笔检查", || {
+        silent_checked_at(&s, "j1").is_some()
+    });
+    assert!(delivered_to(&s, "r1").is_empty(), "没有上级可通知");
+    assert_eq!(s.json_as(None, &["task", "get", "j1"])["state"], "running");
 }
 
 #[test]
@@ -971,179 +1299,97 @@ fn rehanding_a_parent_hands_over_its_whole_subtree() {
     );
 }
 
-fn wait_in<'a>(
-    scope: &'a std::thread::Scope<'a, '_>,
-    s: &'a Session,
-    who: Option<&'a str>,
-    args: &'a [&'a str],
-) -> std::thread::ScopedJoinHandle<'a, Output> {
-    scope.spawn(move || s.bus_as(who, args))
-}
-
 #[test]
-fn wait_settles_at_once_when_nothing_is_open() {
-    let mut s = Session::new();
-    master_and_worker(&mut s, "ok");
-    assert_eq!(s.json(&["wait"])["reason"], "settled");
-}
-
-#[test]
-fn wait_returns_when_a_task_ends_and_does_not_repeat_a_taken_result() {
+fn an_ended_task_is_pushed_to_the_superior_until_it_is_taken() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
-    let out = std::thread::scope(|scope| {
-        let waiting = wait_in(scope, &s, Some("t1"), &["wait", "--json"]);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        s.json_as(Some("t2"), &["task", "next"]);
-        s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
-        waiting.join().unwrap()
-    });
-    let r: Value = serde_json::from_slice(out.stdout.as_bytes()).unwrap();
-    assert_eq!(r["reason"], "news");
-    assert_eq!(
-        (
-            r["tasks"][0]["id"].as_str().unwrap(),
-            r["actions"]["j1"].as_str().unwrap()
-        ),
-        ("j1", "ended")
+    s.json(&["task", "add", "写接口", "--summary", "s", "--to", &r2]);
+    s.json_as(Some("t2"), &["task", "next"]);
+    s.json_as(
+        Some("t2"),
+        &["task", "report", "j1", "done", "--result", "接口写好了"],
     );
-    assert_eq!(s.json(&["wait"])["reason"], "settled", "取走之后就不再提醒");
+    wait_until("上级收到完成通知", || {
+        got(&s, "r1", "j1「写接口」完成，运行 tbus task get j1 取结果")
+    });
+    assert_eq!(
+        s.json_as(None, &["task", "get", "j1"])["collected"],
+        false,
+        "通知送达不等于取走（以操作者身份看，不算取走）"
+    );
+    assert_eq!(
+        s.json(&["task", "get", "j1"])["result"],
+        "接口写好了",
+        "上级按通知来取结果"
+    );
     assert_eq!(s.json(&["task", "get", "j1"])["collected"], true);
 }
 
 #[test]
-fn a_task_that_finished_between_waits_is_still_reported() {
+fn a_workers_note_reaches_the_scheduler_of_its_requirement() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
+    s.json(&[
+        "req",
+        "init",
+        "需求甲",
+        "--summary",
+        "s",
+        "--scheduler",
+        "self",
+    ]);
+    s.json(&[
+        "task",
+        "add",
+        "子任务",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        &r2,
+    ]);
     s.json_as(Some("t2"), &["task", "next"]);
-    s.json_as(Some("t2"), &["task", "report", "j1", "done"]);
-    assert_eq!(
-        s.json(&["wait"])["actions"]["j1"],
-        "ended",
-        "主控没在等的时候做完的，也不能漏"
-    );
-    assert_eq!(s.json(&["wait"])["reason"], "settled");
-}
-
-#[test]
-fn wait_reports_a_task_that_became_ready() {
-    let mut s = Session::new();
-    master_and_worker(&mut s, "ok");
-    assert_eq!(s.json(&["wait"])["reason"], "settled");
-    s.json(&["task", "add", "一", "--summary", "s1"]);
-    let r = s.json(&["wait"]);
-    assert_eq!(
-        (
-            r["reason"].as_str().unwrap(),
-            r["actions"]["j1"].as_str().unwrap()
-        ),
-        ("news", "ready")
-    );
-    s.json(&["task", "cancel", "j1"]);
-    assert_eq!(s.json(&["wait"])["reason"], "settled", "处理掉了就不再提醒");
-}
-
-#[test]
-fn wait_reports_an_unanswered_block_until_the_superior_answers() {
-    let mut s = Session::new();
-    let (r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
-    s.json_as(Some("t2"), &["task", "next"]);
-    s.json_as(
-        Some("t2"),
-        &["task", "report", "j1", "blocked", "--note", "缺文档"],
-    );
-    assert_eq!(s.json(&["wait"])["actions"]["j1"], "blocked");
-    s.json(&["task", "note", "j1", "在这里"]);
-    assert_eq!(
-        s.json(&["wait", "--timeout", "1"])["reason"],
-        "timeout",
-        "答复之后不再算事"
-    );
-}
-
-#[test]
-fn wait_reports_a_task_stuck_behind_a_failed_prerequisite() {
-    let mut s = Session::new();
-    let (r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
-    s.json(&["task", "add", "二", "--summary", "s2", "--after", "j1"]);
-    s.json_as(Some("t2"), &["task", "next"]);
-    s.json_as(
-        Some("t2"),
-        &["task", "report", "j1", "failed", "--note", "做不成"],
-    );
-    let r = s.json(&["wait"]);
-    assert_eq!(r["actions"]["j2"], "stuck");
-    assert_eq!(r["actions"]["j1"], "ended");
-}
-
-#[test]
-fn wait_reports_a_notice_nobody_claimed_in_time() {
-    let mut s = Session::new();
-    s.set_env("BUS_UNCLAIMED_MS", "300");
-    let (r2, _) = master_and_worker(&mut s, "swallow");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
-    wait_until("算作没人领", || {
-        s.json(&["wait", "--timeout", "5"])["actions"]["j1"] == "unclaimed"
+    s.json_as(Some("t2"), &["task", "note", "j2", "做到一半了"]);
+    wait_until("调度 Agent 收到上报", || {
+        got(&s, "r1", "j2 有新的上报，运行 tbus task notes j2 查看")
     });
-}
-
-#[test]
-fn wait_times_out_as_a_check_in_with_exit_code_0() {
-    let mut s = Session::new();
-    let (r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
-    s.json_as(Some("t2"), &["task", "next"]);
-    let out = s.bus(&["wait", "--timeout", "1"]);
-    assert!(out.status.success());
     assert!(
-        String::from_utf8_lossy(out.stdout.as_bytes()).contains("j1")
-            && String::from_utf8_lossy(out.stdout.as_bytes()).contains("进行中")
+        !delivered_to(&s, "r2")
+            .iter()
+            .any(|d| d["text"].as_str().unwrap().contains("有新附注")),
+        "执行方自己写的附注不会再通知它自己"
     );
 }
 
 #[test]
-fn wait_on_a_task_out_of_scope_reports_not_found() {
-    let mut s = Session::new();
-    let (_r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1"]);
-    // 执行者点名等主控自己留着、没派给它的任务：范围之外，当不存在。
-    let (code, err) = s.err_as(Some("t2"), &["wait", "j1"]);
-    assert_eq!((err["kind"].as_str().unwrap(), code), ("not_found", 3));
-    // 默认范围里也没有这条：签到不带出范围外的详情。
-    let r = s.json_as(Some("t2"), &["wait"]);
-    assert_eq!(r["reason"], "settled");
-    assert!(
-        r["tasks"].as_array().unwrap().is_empty(),
-        "范围外的任务不进等待结果"
-    );
-}
-
-#[test]
-fn a_wait_timeout_past_the_limit_is_invalid_params_not_a_panic() {
-    let mut s = Session::new();
-    master_and_worker(&mut s, "ok");
-    let (code, err) = s.err(&["wait", "--timeout", "1e20"]);
-    assert_eq!((err["kind"].as_str().unwrap(), code), ("invalid_params", 6));
-}
-
-#[test]
-fn wait_cut_by_a_stopping_daemon_reports_unavailable() {
+fn a_silent_limit_must_be_a_positive_number_of_minutes() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");
-    s.json(&["task", "add", "一", "--summary", "s1", "--to", &r2]);
-    s.json_as(Some("t2"), &["task", "next"]);
-    let out = std::thread::scope(|scope| {
-        let waiting = wait_in(scope, &s, Some("t1"), &["wait"]);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        s.json(&["server", "stop"]);
-        waiting.join().unwrap()
-    });
-    assert_eq!(out.status.code(), Some(5));
-    assert!(String::from_utf8_lossy(out.stderr.as_bytes()).contains("unavailable"));
+    assert_eq!(
+        s.err(&[
+            "task",
+            "add",
+            "一",
+            "--summary",
+            "s",
+            "--to",
+            &r2,
+            "--silent-timeout",
+            "0"
+        ])
+        .1["kind"],
+        "invalid_params"
+    );
+    assert_eq!(
+        s.json(&["task", "ls", "--json"]).as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(
+        s.err(&["task", "dispatch", "j9", "--to", &r2, "--silent-timeout=-3"])
+            .1["kind"],
+        "invalid_params"
+    );
 }
 
 #[test]
@@ -1166,7 +1412,7 @@ fn a_crashed_plugin_is_restarted_and_its_agents_are_probed() {
 #[test]
 fn a_launch_cut_off_by_a_crash_is_resolved_by_probing() {
     let mut s = Session::new();
-    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.set_env("TBUS_PLUGIN_TIMEOUT_MS", "500");
     s.config("crash-after-start");
     std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
     s.as_terminal(Some("t1"));
@@ -1188,7 +1434,7 @@ fn a_launch_cut_off_by_a_crash_is_resolved_by_probing() {
 #[test]
 fn a_launch_stuck_under_an_unavailable_plugin_is_closed_out() {
     let mut s = Session::new();
-    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.set_env("TBUS_PLUGIN_TIMEOUT_MS", "500");
     s.set_env("BUS_RESTART_MS", "100");
     s.config("crash-and-stay-down");
     std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
@@ -1212,7 +1458,7 @@ fn a_launch_stuck_under_an_unavailable_plugin_is_closed_out() {
 #[test]
 fn a_launch_that_never_happened_leaves_a_gone_record() {
     let mut s = Session::new();
-    s.set_env("BUS_PLUGIN_TIMEOUT_MS", "500");
+    s.set_env("TBUS_PLUGIN_TIMEOUT_MS", "500");
     s.config("hang-start");
     std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
     s.as_terminal(Some("t1"));
@@ -1251,6 +1497,9 @@ fn a_plugin_removed_from_the_config_makes_its_agents_gone() {
 fn late_and_duplicate_messages_are_ignored() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "noisy");
+    // 噪声模式对每次送达都谎报收件人没了，主控也会被报成不在：后面的检查
+    // 都以操作者的身份看整本账。
+    s.as_terminal(None);
     assert_eq!(
         s.json(&["agent", "ls", "--json"]).as_array().unwrap().len(),
         2,
@@ -1265,7 +1514,7 @@ fn late_and_duplicate_messages_are_ignored() {
         "j2",
         "之后的命令照常"
     );
-    assert!(s.root().join("home/logs/bus.log").exists());
+    assert!(s.root().join("home/logs/tbus.log").exists());
 }
 
 #[test]
@@ -1310,13 +1559,8 @@ fn the_whole_scenario_from_the_design_runs_end_to_end() {
         Some("t2"),
         &["task", "report", "j1", "done", "--result", "接口写好了"],
     );
-    let r = s.json(&["wait"]); // 6. 主控等到结果
-    assert_eq!(
-        (
-            r["reason"].as_str().unwrap(),
-            r["tasks"][0]["id"].as_str().unwrap()
-        ),
-        ("news", "j1")
-    );
+    wait_until("6. 主控收到完成通知", || {
+        got(&s, "r1", "j1「写接口」完成，运行 tbus task get j1 取结果")
+    });
     assert_eq!(s.json(&["task", "get", "j1"])["result"], "接口写好了");
 }

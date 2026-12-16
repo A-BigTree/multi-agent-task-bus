@@ -1,6 +1,6 @@
 //! 客户端：连常驻进程、握手、必要时把常驻进程拉起来。
 //!
-//! 连不上套接字时先看单实例锁：锁空着＝常驻进程不在了，就把 `bus serve` 拉
+//! 连不上套接字时先看单实例锁：锁空着＝常驻进程不在了，就把 `tbus serve` 拉
 //! 成脱离进程再等套接字；锁被拿着就是有人在起，干等就行。等的过程中如果发现
 //! `run/start-error.json`，说明它没起来，把原因原样报出去。
 
@@ -157,7 +157,7 @@ async fn open_stream(paths: &Paths) -> Result<UnixStream, RpcError> {
             return Err(RpcError::new(
                 "unavailable",
                 "等了 15 秒还是连不上常驻进程的套接字",
-                "看一眼 logs/bus.log 里有没有线索",
+                "看一眼 logs/tbus.log 里有没有线索",
             ));
         }
         if let Some(error) = read_start_error(paths) {
@@ -171,7 +171,7 @@ async fn open_stream(paths: &Paths) -> Result<UnixStream, RpcError> {
                 return Err(RpcError::new(
                     "unavailable",
                     "常驻进程没了，也没留下原因",
-                    "看一眼 logs/bus.log",
+                    "看一眼 logs/tbus.log",
                 ));
             }
         } else {
@@ -189,7 +189,7 @@ fn lock_free(paths: &Paths) -> bool {
     matches!(try_lock(&lock), Ok(true))
 }
 
-/// 把 `bus serve` 拉成脱离进程，日志进 `logs/bus.log`。
+/// 把 `tbus serve` 拉成脱离进程，日志进 `logs/tbus.log`。
 fn start_daemon(paths: &Paths) -> Result<(), RpcError> {
     paths
         .create_dirs()
@@ -199,37 +199,37 @@ fn start_daemon(paths: &Paths) -> Result<(), RpcError> {
     command.arg("serve");
     // 常驻进程必须守着和客户端同一个根目录；客户端手里的根目录就是权威。
     command.env("TASK_BUS_HOME", &paths.root);
-    spawn_detached(&mut command, &paths.logs.join("bus.log"))
+    spawn_detached(&mut command, &paths.logs.join("tbus.log"))
         .map_err(|error| RpcError::internal(format!("拉不起常驻进程：{error}")))?;
     Ok(())
 }
 
 /// 找能 `serve` 的程序：生产里客户端就在 bus 进程里，直接用自己；测试里跑的
-/// 是测试二进制，cargo 把真的 `bus` 摆在上层的 `target/debug/bus`（`deps/`
+/// 是测试二进制，cargo 把真的 `tbus` 摆在上层的 `target/debug/tbus`（`deps/`
 /// 里的 `bus-<哈希>` 可能是 `cargo test` 给 `main.rs` 编出来的测试壳，起不了
-/// 常驻进程），先找它；再在同目录里扫编出来的 `bus`（名字带哈希）兜底。CI
+/// 常驻进程），先找它；再在同目录里扫编出来的 `tbus`（名字带哈希）兜底。CI
 /// 上（GitHub Actions 的 runner 镜像）lib 测试二进制还会被摆进
 /// `target/debug/build/task_bus/<哈希>/out/`——两个目录启发式在那里都落空，
-/// 所以最后用编译期的检出路径指到 `target/debug/bus`：那次编译就发生在同
+/// 所以最后用编译期的检出路径指到 `target/debug/tbus`：那次编译就发生在同
 /// 一个检出的 target 目录里，CI 和本地都成立。
 fn daemon_program() -> Result<PathBuf, RpcError> {
     let exe = std::env::current_exe()
         .map_err(|error| RpcError::internal(format!("拿不到当前可执行文件：{error}")))?;
-    if exe.file_name().and_then(|name| name.to_str()) == Some("bus") {
+    if exe.file_name().and_then(|name| name.to_str()) == Some("tbus") {
         return Ok(exe);
     }
     if let Some(dir) = exe.parent() {
         if let Some(parent) = dir.parent() {
-            let canonical = parent.join("bus");
+            let canonical = parent.join("tbus");
             if canonical.is_file() {
                 return Ok(canonical);
             }
         }
-        if let Ok(found) = newest_bus_in(dir) {
+        if let Ok(found) = newest_tbus_in(dir) {
             return Ok(found);
         }
     }
-    let checked_out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/bus");
+    let checked_out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/tbus");
     if checked_out.is_file() {
         return Ok(checked_out);
     }
@@ -238,8 +238,8 @@ fn daemon_program() -> Result<PathBuf, RpcError> {
     ))
 }
 
-/// 目录里编出来的 `bus`：名字是 `bus` 或 `bus-<哈希>`（不含点），取修改时间最新的。
-fn newest_bus_in(dir: &Path) -> Result<PathBuf, RpcError> {
+/// 目录里编出来的 `tbus`：名字是 `tbus` 或 `bus-<哈希>`（不含点），取修改时间最新的。
+fn newest_tbus_in(dir: &Path) -> Result<PathBuf, RpcError> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
     let entries = std::fs::read_dir(dir)
         .map_err(|error| RpcError::internal(format!("读不了目录 {}：{error}", dir.display())))?;
@@ -248,8 +248,8 @@ fn newest_bus_in(dir: &Path) -> Result<PathBuf, RpcError> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let is_bus = name == "bus" || (name.starts_with("bus-") && !name.contains('.'));
-        if !is_bus || !path.is_file() {
+        let is_tbus = name == "tbus" || (name.starts_with("tbus-") && !name.contains('.'));
+        if !is_tbus || !path.is_file() {
             continue;
         }
         let modified = entry
@@ -298,7 +298,7 @@ mod tests {
         assert!(program.is_file());
         let name = program.file_name().and_then(|name| name.to_str()).unwrap();
         assert!(
-            name == "bus" || name.starts_with("bus-"),
+            name == "tbus" || name.starts_with("tbus-"),
             "找到的是 {}",
             program.display()
         );
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_newest_built_bus_wins_and_lookalikes_are_ignored() {
-        let dir = std::env::temp_dir().join(format!("bus-find-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tbus-find-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let touch = |path: &Path, seconds: u64| {
             let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
@@ -320,25 +320,25 @@ mod tests {
             std::fs::write(&path, b"").unwrap();
             path
         };
-        let old = write("bus-old");
+        let old = write("tbus-old");
         touch(&old, 10);
-        let lookalike = write("bus-1.2"); // 带点，不是编出来的二进制
+        let lookalike = write("tbus-1.2"); // 带点，不是编出来的二进制
         touch(&lookalike, 30);
         let unrelated = write("other"); // 根本不是 bus
         touch(&unrelated, 30);
-        let new = write("bus-new");
+        let new = write("tbus-new");
         touch(&new, 20);
-        assert_eq!(newest_bus_in(&dir).unwrap(), new);
+        assert_eq!(newest_tbus_in(&dir).unwrap(), new);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_directory_without_a_built_bus_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("bus-find-none-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tbus-find-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("bus.d"), b"").unwrap(); // 带点
+        std::fs::write(dir.join("tbus.d"), b"").unwrap(); // 带点
         std::fs::write(dir.join("readme.md"), b"").unwrap();
-        assert!(newest_bus_in(&dir).is_err());
+        assert!(newest_tbus_in(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

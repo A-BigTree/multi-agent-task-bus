@@ -2,7 +2,7 @@
 
 A task bus for multi-agent systems: the todo list is the only goal, agents never see each other, and every runtime plugs in.
 
-以需求任务为中心、把多个 Agent 的协作串起来的任务总线，用 Rust 实现，命令行叫 `bus`。
+以需求任务为中心、把多个 Agent 的协作串起来的任务总线，用 Rust 实现，命令行叫 `tbus`。
 
 ## 定位
 
@@ -29,63 +29,75 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 使用
 
-构建：`cargo build --release`，产物是 `target/release/bus` 和 `target/release/bus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`bus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/bus-plugin-herdr/`，脚本最后会打印现成的配置段。
+构建：`cargo build --release`，产物是 `target/release/tbus` 和 `target/release/tbus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`tbus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/tbus-plugin-herdr/`，脚本最后会打印现成的配置段。
+
+发版：从 master 开 `release/vX.Y.Z` 分支，在 `docs/releases/vX.Y.Z.md` 写版本说明，开 PR 合入 master；合并后 Release 工作流自动校验、打包并创建 tag 和 GitHub Release（详见[发版说明](docs/releases/README.md)）。
 
 配置在根目录的 `config/config.toml`，根目录缺省是 `~/.task-bus`，也可以用环境变量 `TASK_BUS_HOME` 指到别处。最小的一份，以 herdr-core 运行时为例：
 
 ```toml
-[bus]
-wait_timeout = 180              # bus wait 一次最多等多久（秒），缺省 180
+[tbus]
+silent_timeout = 30             # 任务多久没有一点动静就先探一次活（分钟），缺省 30；派任务时可以按任务覆盖
+renotify_timeout = 5            # 结果通知送达后上级多久没取走就再通知一次（分钟），缺省 5
 
 [plugin.herdr-core]
-command = ["/absolute/path/to/bus-plugin-herdr"]  # 插件的拉起命令；装到 PATH 上可只写名字
+command = ["/absolute/path/to/tbus-plugin-herdr"]  # 插件的拉起命令；装到 PATH 上可只写名字
 detect = "HC_TERMINAL_ID"       # 总线靠这个变量认调用方是谁（见下）
 hc = "hc"                       # herdr 运行时的命令行入口，缺省就是 hc
 ready_timeout = 30              # 拉起之后等 Agent 就绪的秒数，缺省 30
 
 [plugin.herdr-core.agent.worker]
 summary = "干活的执行 Agent"
-command = ["mf", "-m", "glm-5.4"]   # 拉起这种 Agent 的命令
+command = ["mf"]                # 启动这种 Agent 的命令；模型这类参数在创建时用 --arg 给
 
 [plugin.herdr-core.params]
 start = ["--no-notify"]         # 透传给运行时的额外参数：拉起终端时不发通知
 ```
 
-`agent.<种类>` 可以配多段，`bus agent create <种类>` 按名字取用。总线自己只读 `command` 和 `detect`，这段里其余的键在握手时原样交给插件。`detect` 是给总线看的：它在插件握手之前就知道该看调用方环境里的哪个变量来认人——插件还没起来时，带着这个变量的调用方会收到报错，而不会被当成操作者。herdr 拉起的终端挂在「第一次启动总线的那个终端」之下（Herdr Desktop 中显示在它的子项），之后换了终端派活也不跟着换；想换身份，先 `bus server stop`，再从新的终端里运行一次 `bus`。`params.start = ["--no-notify"]` 关掉拉起时的通知提示。herdr-core 插件的完整配置（`hc` 的位置、Agent 种类、各功能的参数）见[技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)第 13 节。没有配置文件就是没有插件；第一条 `bus` 命令会顺手把常驻进程拉起来。
+`agent.<种类>` 可以配多段，`tbus agent create <种类>` 按名字取用。创建时给的 `--arg` 按先后接在种类的 `command` 后面，例如 `tbus agent create worker --cwd /repo --arg -m --arg glm-4.6` 拉起的就是 `mf -m glm-4.6`；值以 `-` 开头时写成 `--arg=-m`。总线自己只读 `command` 和 `detect`，这段里其余的键在握手时原样交给插件。`detect` 是给总线看的：它在插件握手之前就知道该看调用方环境里的哪个变量来认人——插件还没起来时，带着这个变量的调用方会收到报错，而不会被当成操作者。herdr 拉起的终端挂在「第一次启动总线的那个终端」之下（Herdr Desktop 中显示在它的子项），之后换了终端派活也不跟着换；想换身份，先 `tbus server stop`，再从新的终端里运行一次 `tbus`。`params.start = ["--no-notify"]` 关掉拉起时的通知提示。herdr-core 插件的完整配置（`hc` 的位置、Agent 种类、各功能的参数）见[技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)第 13 节。没有配置文件就是没有插件；第一条 `tbus` 命令会顺手把常驻进程拉起来。
 
 ### 常驻进程
 
-每条 `bus <命令>` 都是一次性的短进程，它连到同根目录的**常驻进程**（Unix socket，`~/.task-bus/run/bus.sock`）干活：常驻进程持有账本和插件连接，第一次使用时自动拉起，之后一直活着。同一个根目录同时只有一个常驻进程（锁文件保证）。
+每条 `tbus <命令>` 都是一次性的短进程，它连到同根目录的**常驻进程**（Unix socket，`~/.task-bus/run/tbus.sock`）干活：常驻进程持有账本和插件连接，第一次使用时自动拉起，之后一直活着。同一个根目录同时只有一个常驻进程（锁文件保证）。
 
 | 命令 | 作用 |
 |---|---|
-| `bus server status` | 看常驻进程的 pid、已运行时长和各插件的状态（`starting`/`ready`/`down`/`unavailable`）。没在跑会顺手拉起再报 |
-| `bus server stop` | 让常驻进程回完当前请求后优雅退出；没在跑也返回成功。**不停 Agent 实例**——hc 终端照常活着 |
-| `bus serve` | 常驻进程本体（隐藏命令，自动拉起内部用的；想前台看日志可以手动跑） |
+| `tbus server status` | 看常驻进程的 pid、已运行时长和各插件的状态（`starting`/`ready`/`down`/`unavailable`）。没在跑会顺手拉起再报 |
+| `tbus server stop` | 让常驻进程回完当前请求后优雅退出；没在跑也返回成功。**不停 Agent 实例**——hc 终端照常活着 |
+| `tbus serve` | 常驻进程本体（隐藏命令，自动拉起内部用的；想前台看日志可以手动跑） |
 
-`stop` 之后再跑任何 `bus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。日志在 `~/.task-bus/logs/`：常驻进程写 `bus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
+`stop` 之后再跑任何 `tbus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。日志在 `~/.task-bus/logs/`：常驻进程写 `tbus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
 
-主控的流程。主控在自己所在运行时的终端里调 `bus`，总线检测出运行时，把它登记成 `r1`（下面的输出是真实格式）：
+主控的流程。主控在自己所在运行时的终端里调 `tbus`，总线检测出运行时，把它登记成 `r1`（下面的输出是真实格式）：
 
 ```console
-$ bus agent ls
+$ tbus agent ls
 1（r1）
-$ bus agent create reviewer --cwd /repo
-已建 r2（reviewer），运行时 ID 是 t8q
-$ bus task add "写接口" --summary "给订单模块补齐增删改查的 REST 接口" --to r2
+$ tbus agent create worker --cwd /repo --arg -m --arg glm-4.6
+已建 r2（worker），运行时 ID 是 t8q
+$ tbus task add "写接口" --summary "给订单模块补齐增删改查的 REST 接口" --to r2
 j1 排队中：写接口
-$ bus wait
-j1 写接口 完成 ended
-$ bus task get j1
+```
+
+之后主控什么都不用做。执行 Agent 做完申报，总线把结果通知推进主控的终端：
+
+```
+[tbus] j1「写接口」完成，运行 tbus task get j1 取结果。
+```
+
+```console
+$ tbus task get j1
 j1 完成：写接口
 ```
 
-`bus wait` 回来的每件事都要主控处理：`ended` 就去取结果，`blocked` 就在任务上写附注答复，处理完再 `wait` 直到它说「没有要等的任务」。
+主控 `task get` 这条任务，才算通知送到了；一直不取，总线隔一段时间（缺省 5 分钟）再通知一次，直到取走。总线只在三件事上通知：任务结束、静默到期又探不出实例死活、调度模式下执行方的上报。
+
+静默这一条是有意收窄的：执行 Agent 埋头干半小时代码、一次也不调 `tbus`，是正常的。所以到了 `silent_timeout`（派任务时可用 `--silent-timeout <分钟>` 按任务指定）总线先去问插件实例还在不在——还在就只记一笔，不惊动任何人；不在了按「实例没了」处理，任务转丢失；只有插件答不上来、分不清死活时才通知上级。可派、阻塞、卡在前置、送不过去、没人领这些都不通知，`tbus task ls` 和看板上看得到。通知送不进去时总线自己按退避重试，不需要谁来重新派发。
 
 执行 Agent 的流程——收到「新任务」的通知之后领取全文，干完申报：
 
 ```console
-$ bus task next
+$ tbus task next
 j1  写接口
 简要描述：给订单模块补齐增删改查的 REST 接口
 状态：进行中
@@ -93,12 +105,45 @@ j1  写接口
 ……
 --- 怎么申报 ---
 ……
-$ bus task report j1 done --result "接口写好了"
+$ tbus task report j1 done --result "接口写好了"
 j1 完成：写接口
 ```
 
-每条命令什么时候用、`--json` 后给哪些字段，运行 `bus --skill` 看手册；要查方法的精确参数和返回值，用 `bus schema`。
+每条命令什么时候用、`--json` 后给哪些字段，运行 `tbus --skill` 看手册；要查方法的精确参数和返回值，用 `tbus schema`。
+
+### 需求与调度 Agent
+
+一件需求要分给多个 Agent 做时，用 `tbus req init` 建一条需求，并指定负责调度的 Agent：
+
+```console
+$ tbus req init "给订单模块补齐接口" --summary "订单模块的 REST 接口" --scheduler dispatcher --cwd /repo
+已建需求 j1「给订单模块补齐接口」，调度 Agent 是 r2（dispatcher）
+$ tbus task add "写接口" --summary "…" --under j1 --to r3
+j2 排队中：写接口
+```
+
+`--scheduler` 有三种写法：种类名是新拉起一个（`--cwd` 必须给），`r<n>` 是用已有的 Agent，`self` 是调用方自己当调度 Agent。后续的任务都挂在需求之下（任意深度）。需求被领取之后，它下面的任务就在调度模式里：执行方用 `tbus task note <j> "进度或结果"` 上报，总线把每条上报通知给调度 Agent，由调度 Agent（或者更有上下文的上级）读附注、分析产物，用 `tbus task report` 判定任务有没有完成。这是约定而不是限制，`report` 对执行方照常可用。`tbus req ls` 列出每个需求和它全部后代的进度。
+
+### 接入看板
+
+看板不经过命令行，直接连常驻进程的 socket（`~/.task-bus/run/tbus.sock`）发 JSON-RPC 2.0 请求：一行一条 JSON，写一行请求、读一行回复。不需要先 `hello`；请求里不带身份变量，调用方就是操作者，看得到整本账。`tbus schema` 输出的 OpenRPC 文档是接口的契约。
+
+```console
+$ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"task.list","params":{"all":true}}' | nc -U ~/.task-bus/run/tbus.sock
+{"jsonrpc":"2.0","id":1,"result":[…]}
+```
+
+常用的几个方法：
+
+| 方法 | 参数 | 返回 |
+|---|---|---|
+| `task.list` | `all`（连结束的也列）、`under`（某个任务的子树）、`req`（属于某个需求）、`states`（状态数组）、`assignee`（派给谁）；都可以省 | 任务数组：`id`、`title`、`summary`、`state`、`parent`、`requirement`、`scheduler`、`assignee`、`attempt`、`ended`、`collected`、`create_time`、`update_time`、`ended_time`、`notes`（附注条数）等 |
+| `req.list` | 无 | 需求数组：`id`、`title`、`state`、`scheduler`、`counts`（后代按状态计数）、三个时间 |
+| `task.get` | `id`；`description`、`events` 可选 | 一条任务的详情，含结果、附注；可选全文和流转记录 |
+| `agent.list` | 无 | Agent 数组 |
+
+结果正文不在 `task.list` 里，用 `task.get` 取。看板进程不要带着身份变量（如 `HC_TERMINAL_ID`）去连，否则会被当成某个 Agent，只能看到它范围内的记录。
 
 ## 状态
 
-核心与 herdr-core 插件均已实现：技术设计第 1 节的六步主线有端到端测试盖着；herdr-core 插件有假 `hc` 的插件测试和端到端测试，真实 `hc` 的集成测试在装了 `hc` 且本机 core 在跑时也会跑，插件协议做过纸面检验（见[插件协议](docs/references/plugin-protocol.md)）。真实 Agent 的冒烟测试标了 `#[ignore]`——它花钱，跑之前须经人同意。讨论的结论见 [需求讨论纪要](docs/discussions/2026-12-10-task-bus-discussion.md)，技术设计见 [技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)。
+核心与 herdr-core 插件均已实现：技术设计第 1 节的六步主线有端到端测试盖着；herdr-core 插件有假 `hc` 的插件测试和端到端测试，真实 `hc` 的集成测试在装了 `hc` 且本机 core 在跑时也会跑，插件协议做过纸面检验（见[插件协议](docs/references/plugin-protocol.md)）。真实 Agent 的冒烟测试标了 `#[ignore]`——它花钱，跑之前须经人同意。讨论的结论见 [需求讨论纪要](docs/discussions/2026-12-10-task-bus-discussion.md)，技术设计见 [技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)；改名、`--arg`、查询接口、需求与推送通知的修订见 [2026-12-15 的设计](docs/superpowers/specs/2026-12-15-tbus-req-design.md)。

@@ -3,7 +3,7 @@
 //! 全部是吃 [`Snapshot`] 吐答案的纯函数，不碰账本；任务 6 的流转规则和
 //! 后面的命令都建在它们上面。
 
-use crate::model::{Agent, AgentState, Caller, Id, Task, TaskState};
+use crate::model::{Agent, AgentState, Caller, Id, Task, TaskState, TaskType};
 use crate::store::Snapshot;
 
 /// 范围检查的目标：一条任务，或一个 Agent。
@@ -63,6 +63,32 @@ pub fn superior_of(s: &Snapshot, task_id: Id) -> Caller {
         .and_then(|t| t.parent_id)
         .and_then(|parent| held_holder_upward(s, parent));
     answer_of(s, held, task)
+}
+
+/// 任务所属的需求：沿 `parent_id` 走到根，根是需求（[`TaskType::Req`]）就是它；
+/// 走到环或者根不是需求，就没有。需求自己属于它自己。
+pub fn requirement_of(s: &Snapshot, task_id: Id) -> Option<Id> {
+    let mut seen = Vec::new();
+    let mut cur = task_id;
+    loop {
+        if seen.contains(&cur) {
+            return None; // 环，停
+        }
+        seen.push(cur);
+        let t = s.tasks.get(&cur)?;
+        match t.parent_id {
+            Some(parent) => cur = parent,
+            None => return (t.task_type == TaskType::Req).then_some(cur),
+        }
+    }
+}
+
+/// 需求的调度 Agent：需求正被持有时它的持有者；还没领、结束了，就不是。
+pub fn scheduler_of(s: &Snapshot, requirement: Id) -> Option<Id> {
+    let req = s.tasks.get(&requirement)?;
+    (req.task_type == TaskType::Req && chain_held(req))
+        .then_some(req.assignee_id)
+        .flatten()
 }
 
 /// 谁看得到什么。操作者看整本账；Agent 的范围是五条：
@@ -207,7 +233,7 @@ fn visible_agent(s: &Snapshot, me: Id, id: Id, created: &[Id], roots: &[Id]) -> 
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{AgentOrigin, AgentState, TaskState};
+    use crate::model::{AgentOrigin, AgentState, TaskState, TaskType};
     use crate::runtime::flow::{agent, task};
     use crate::store::Snapshot;
 
@@ -342,6 +368,32 @@ mod tests {
         s.tasks
             .insert(7, task(7, None, Some(1), Some(3), TaskState::Queued));
         assert_eq!(manager_of(&s, 7), Caller(Some(1)));
+    }
+
+    #[test]
+    fn a_task_belongs_to_the_requirement_at_its_root_and_the_scheduler_is_who_holds_it() {
+        let mut s = fixture();
+        let mut req = task(10, None, Some(1), Some(2), TaskState::Running);
+        req.task_type = TaskType::Req;
+        s.tasks.insert(10, req);
+        s.tasks
+            .insert(11, task(11, Some(10), Some(2), Some(3), TaskState::Running));
+        s.tasks
+            .insert(12, task(12, Some(11), Some(3), Some(3), TaskState::Running));
+        assert_eq!(requirement_of(&s, 10), Some(10), "需求属于它自己");
+        assert_eq!(
+            requirement_of(&s, 12),
+            Some(10),
+            "任意深度的后代都属于根上的需求"
+        );
+        assert_eq!(requirement_of(&s, 1), None, "根不是需求的任务没有所属需求");
+        assert_eq!(scheduler_of(&s, 10), Some(2));
+        // 需求还没被领取：没有调度 Agent。
+        s.tasks.get_mut(&10).unwrap().state = TaskState::Queued;
+        assert_eq!(scheduler_of(&s, 10), None);
+        // 需求结束了：也没有。
+        s.tasks.get_mut(&10).unwrap().state = TaskState::Done;
+        assert_eq!(scheduler_of(&s, 10), None);
     }
 
     #[test]

@@ -47,5 +47,6 @@
 - `docs/discussions/`：需求讨论纪要（D1–D11 的来源）。
 - `docs/superpowers/specs/`：技术设计（已审批；与实现有出入处以代码注释里的裁定为准）。
 - `docs/references/plugin-protocol.md`：插件协议 + 纸面检验（两个假想插件过七条消息的已知缺口）。
+- `docs/releases/README.md`：发版流程与版本说明模板（`release/vX.Y.Z` PR 合并即自动发布）。
 - `README.md`：使用说明与最小配置示例（改配置解析或 CLI 时同步）。
 - `crates/task_bus/src/SKILL.md`：给 Agent 看的手册——改了面向 Agent 的行为就要改它，有测试核对手册与命令表一致。

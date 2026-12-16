@@ -745,6 +745,31 @@ mod tests {
     }
 
     #[test]
+    fn the_manual_spells_out_the_usage_and_parameters_of_every_command() {
+        let skill = include_str!("SKILL.md");
+        for name in command_names() {
+            let heading = format!("## tbus {name}\n");
+            let start = skill
+                .find(&heading)
+                .unwrap_or_else(|| panic!("手册里没有单独的 {heading}段"));
+            let rest = &skill[start + heading.len()..];
+            let section = rest.split("\n## ").next().unwrap_or(rest);
+            let usage = section
+                .lines()
+                .find(|line| line.starts_with("用法："))
+                .unwrap_or_else(|| panic!("tbus {name} 的段落缺「用法：」"));
+            assert!(
+                usage.contains(&format!("tbus {name}")),
+                "tbus {name} 的用法行没带完整命令名：{usage}"
+            );
+            assert!(
+                section.contains("\n参数："),
+                "tbus {name} 的段落缺「参数：」"
+            );
+        }
+    }
+
+    #[test]
     fn a_status_result_becomes_one_readable_line() {
         let line = status_line(&json!({
             "pid": 42,

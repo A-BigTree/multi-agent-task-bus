@@ -138,14 +138,14 @@ flowchart TD
     j3["j3 子任务"]
     j1 -->|子任务| j2
     j1 -->|子任务| j3
-    r1 -.->|req init 建需求并派给 r2| j1
-    r1 -.->|task add 拆分派发| j2
-    r1 -.->|task add 拆分派发| j3
-    r2 -.->|领取并监控| j1
-    r2 -.->|task report 判定| j2
-    r2 -.->|task report 判定| j3
-    r3 -.->|领取执行| j2
-    r4 -.->|领取执行| j3
+    r1 -. req init 建需求并派给 r2 .-> j1
+    r1 -. task add 拆分派发 .-> j2
+    r1 -. task add 拆分派发 .-> j3
+    r2 -. 领取并监控 .-> j1
+    r2 -. task report 判定 .-> j2
+    r2 -. task report 判定 .-> j3
+    r3 -. 领取执行 .-> j2
+    r4 -. 领取执行 .-> j3
 ```
 
 ### 接入看板

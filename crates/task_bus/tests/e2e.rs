@@ -23,6 +23,30 @@ fn the_first_command_starts_the_daemon_and_stop_ends_it() {
 }
 
 #[test]
+fn a_restart_reloads_the_config_under_a_new_daemon() {
+    let s = Session::new();
+    s.config("ok");
+    let before = s.json(&["server", "status"]);
+    assert_eq!(before["plugins"][0]["state"], "ready");
+    // 改配置：插件换成握手不过的模式，重启之后才生效。
+    s.config("bad-version");
+    let after = s.json(&["server", "restart"]);
+    assert_ne!(after["pid"], before["pid"], "换了新的常驻进程");
+    assert_eq!(after["plugins"][0]["state"], "unavailable", "新配置生效了");
+    assert_eq!(s.json(&["server", "status"])["pid"], after["pid"]);
+}
+
+#[test]
+fn a_restart_without_a_running_daemon_starts_one() {
+    let s = Session::new();
+    s.config("ok");
+    let started = s.json(&["server", "restart"]);
+    assert_eq!(started["plugins"][0]["state"], "ready");
+    assert!(s.paths().socket.exists());
+    s.json(&["server", "stop"]);
+}
+
+#[test]
 fn a_second_daemon_on_the_same_root_leaves_at_once() {
     let s = Session::new();
     s.config("ok");

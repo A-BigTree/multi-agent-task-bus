@@ -39,6 +39,7 @@
 | `tbus task notes <j>` | 看一条任务下的附注 |
 | `tbus server status` | 看常驻进程和各插件的状态 |
 | `tbus server stop` | 让常驻进程退出 |
+| `tbus server restart` | 重启常驻进程，让改过的配置生效 |
 | `tbus schema` | 打印 OpenRPC 文档 |
 
 ## tbus agent create
@@ -446,6 +447,21 @@
 成功，`--json` 后返回 `{"stopped": false}`。收摊用这条命令，别直接 kill。
 
 什么时候用：这个根目录的活全部干完了，或者要换根目录之前。
+
+## tbus server restart
+
+用法：tbus server restart
+
+参数：无。
+
+做什么：停掉常驻进程，再按当前的配置拉起一个新的，返回新进程的状态（字段同
+`tbus server status`）。没有常驻进程时直接拉起一个。**不停 Agent 实例**——hc
+终端照常活着；在途请求会失败，重要操作别在重启时做。
+
+什么时候用：改过 `config/config.toml`（插件命令、Agent 种类、超时等）之后。
+配置只在常驻进程启动时读一次，不重启不生效。
+
+`--json` 后的字段：同 `tbus server status`。
 
 ## tbus schema
 

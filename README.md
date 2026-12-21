@@ -64,9 +64,10 @@ start = ["--no-notify"]         # 透传给运行时的额外参数：拉起终�
 |---|---|
 | `tbus server status` | 看常驻进程的 pid、已运行时长和各插件的状态（`starting`/`ready`/`down`/`unavailable`）。没在跑会顺手拉起再报 |
 | `tbus server stop` | 让常驻进程回完当前请求后优雅退出；没在跑也返回成功。**不停 Agent 实例**——hc 终端照常活着 |
+| `tbus server restart` | 停掉常驻进程并按当前配置拉起一个新的，返回新进程状态；**不停 Agent 实例**。改了 `config.toml` 之后用它让配置生效 |
 | `tbus serve` | 常驻进程本体（隐藏命令，自动拉起内部用的；想前台看日志可以手动跑） |
 
-`stop` 之后再跑任何 `tbus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。日志在 `~/.task-bus/logs/`：常驻进程写 `tbus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
+`stop` 之后再跑任何 `tbus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。配置只在常驻进程启动时读一次，改了 `config/config.toml` 用 `tbus server restart` 生效。日志在 `~/.task-bus/logs/`：常驻进程写 `tbus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
 
 主控的流程。主控在自己所在运行时的终端里调 `tbus`，总线检测出运行时，把它登记成 `r1`（下面的输出是真实格式）：
 

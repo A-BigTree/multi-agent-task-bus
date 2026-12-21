@@ -137,6 +137,8 @@ enum ServerAction {
     Status,
     /// 让常驻进程退出；没有在跑的就当成功。
     Stop,
+    /// 重启常驻进程，让改过的配置生效。
+    Restart,
 }
 
 #[derive(Debug, Subcommand)]
@@ -227,6 +229,9 @@ pub fn main() -> i32 {
         Cmd::Server {
             action: ServerAction::Stop,
         } => run_stop(cli.json),
+        Cmd::Server {
+            action: ServerAction::Restart,
+        } => run_restart(cli.json),
     }
 }
 
@@ -287,6 +292,27 @@ fn run_stop(json_output: bool) -> i32 {
                 &Out {
                     json: result,
                     human: human.to_owned(),
+                },
+                json_output,
+            );
+            0
+        }
+        Err(error) => output::fail(&error, json_output),
+    }
+}
+
+/// `server restart`：停掉旧常驻进程，按当前配置拉起新的再报状态。
+fn run_restart(json_output: bool) -> i32 {
+    let Some(paths) = paths_or_report() else {
+        return 1;
+    };
+    match client::restart(&paths) {
+        Ok(result) => {
+            let human = format!("常驻进程已重启。{}", status_line(&result));
+            output::print(
+                &Out {
+                    json: result,
+                    human,
                 },
                 json_output,
             );

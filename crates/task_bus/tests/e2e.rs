@@ -1300,6 +1300,51 @@ fn rehanding_a_parent_hands_over_its_whole_subtree() {
 }
 
 #[test]
+fn a_task_assigned_to_itself_is_not_reported_back_to_the_assignee() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    // 执行 Agent r2 建任务派给自己，领了干完申报。
+    s.as_terminal(Some("t2"));
+    s.json(&["task", "add", "写接口", "--summary", "s", "--to", &r2]);
+    s.json(&["task", "next"]);
+    s.json(&["task", "report", "j1", "done", "--result", "写好了"]);
+    // 通知循环节拍 100ms，等几个节拍确认不会冒出给自己的完成通知。
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !got(&s, "r2", "完成，运行 tbus task get j1"),
+        "派给自己的任务结束了不用再通知自己：{:?}",
+        delivered_to(&s, "r2")
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["result"], "写好了");
+}
+
+#[test]
+fn a_bare_plugin_name_is_launched_from_the_root_plugins_dir() {
+    let mut s = Session::new();
+    let nested = s.paths().root.join("plugins/fake");
+    std::fs::create_dir_all(&nested).unwrap();
+    let target = nested.join("fake");
+    std::fs::copy(fake_plugin_exe(), &target).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        s.paths().config,
+        "[plugin.fake]\ncommand = ['fake', '--fake-plugin', 'ok']\n",
+    )
+    .unwrap();
+    std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let agent = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    assert_eq!(
+        agent["runtime_id"], "t2",
+        "裸名插件从根目录 plugins/ 拉起并完成握手"
+    );
+}
+
+#[test]
 fn an_ended_task_is_pushed_to_the_superior_until_it_is_taken() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");

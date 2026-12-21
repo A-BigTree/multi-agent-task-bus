@@ -79,7 +79,7 @@ pub fn plan(s: &Snapshot, facts: &BTreeMap<Id, Facts>, now: i64, limits: &Limits
             TaskState::Done | TaskState::Failed | TaskState::Lost => {
                 if t.collected_time.is_none()
                     && due(t.result_notified_time, now, limits.renotify_ms)
-                    && let Some(to) = reachable(s, rules::superior_of(s, t.id).0)
+                    && let Some(to) = superior_to_notify(s, t)
                 {
                     out.notices.push(Notice {
                         agent: to,
@@ -134,6 +134,13 @@ pub(crate) fn reachable(s: &Snapshot, agent: Option<Id>) -> Option<Id> {
     let a = s.agents.get(&id)?;
     (a.state != AgentState::Gone && a.runtime_id.as_deref().is_some_and(|x| !x.is_empty()))
         .then_some(id)
+}
+
+/// 要通知的上级：能联系上，而且不是执行方自己——任务派给自己时，结束了
+/// 不用再通知自己（2026-12-21）。
+pub(crate) fn superior_to_notify(s: &Snapshot, t: &Task) -> Option<Id> {
+    let to = reachable(s, rules::superior_of(s, t.id).0)?;
+    (Some(to) != t.assignee_id).then_some(to)
 }
 
 /// 执行方附注的收件人：任务所属需求的调度 Agent，而且不是执行方自己。
@@ -197,6 +204,34 @@ mod tests {
         assert!(plan(&s).is_empty(), "刚通知过，等一等");
         s.tasks.get_mut(&1).unwrap().result_notified_time = Some(3 * MIN);
         assert_eq!(plan(&s).len(), 1, "上级一直没取走，隔一段时间再通知");
+    }
+
+    #[test]
+    fn a_task_assigned_to_itself_does_not_notify_the_assignee() {
+        let mut s = fixture();
+        // j1 派给 r1，r1 就是它的创建者和上级：结束了不再通知 r1 自己。
+        s.tasks
+            .insert(1, task(1, None, Some(1), Some(1), TaskState::Done));
+        assert!(
+            plan(&s, &BTreeMap::new(), 10 * MIN, &limits())
+                .notices
+                .is_empty()
+        );
+        // 上级换成别人（r2 建、派给自己 r2），照常不通知 r2。
+        s.tasks
+            .insert(1, task(1, None, Some(2), Some(2), TaskState::Failed));
+        assert!(
+            plan(&s, &BTreeMap::new(), 10 * MIN, &limits())
+                .notices
+                .is_empty()
+        );
+        // 派给别人时照常通知上级。
+        s.tasks
+            .insert(1, task(1, None, Some(2), Some(3), TaskState::Done));
+        assert_eq!(
+            plan(&s, &BTreeMap::new(), 10 * MIN, &limits()).notices[0].agent,
+            2
+        );
     }
 
     #[test]

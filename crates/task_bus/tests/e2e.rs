@@ -1408,6 +1408,99 @@ fn a_workers_note_reaches_the_scheduler_of_its_requirement() {
 }
 
 #[test]
+fn a_requirement_scheduler_monitors_and_the_creator_keeps_splitting_tasks() {
+    let mut s = Session::new();
+    s.config("ok");
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\nt4\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let r2 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    let r3 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    // r1 建需求，新拉一个调度 Agent r4；它领取 j1 后成为调度 Agent。
+    let opened = s.json(&[
+        "req",
+        "init",
+        "需求甲",
+        "--summary",
+        "s",
+        "--scheduler",
+        "echo",
+        "--cwd",
+        "/repo",
+    ]);
+    let t4 = opened["scheduler"]["runtime_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.json_as(Some(&t4), &["task", "next"]);
+    // r4 持有需求后，r1 仍能在需求下拆分、派发任务。
+    let j1 = s.json(&[
+        "task",
+        "add",
+        "子任务一",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        r2["id"].as_str().unwrap(),
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let j2 = s.json(&[
+        "task",
+        "add",
+        "子任务二",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        r3["id"].as_str().unwrap(),
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let t2 = r2["runtime_id"].as_str().unwrap();
+    let t3 = r3["runtime_id"].as_str().unwrap();
+    s.json_as(Some(t2), &["task", "next"]);
+    s.json_as(Some(t3), &["task", "next"]);
+    // 执行方写附注：调度 Agent 收到上报。
+    s.json_as(Some(t2), &["task", "note", &j1, "做完了"]);
+    wait_until("调度 Agent 收到上报", || {
+        got(&s, "r4", "有新的上报，运行 tbus task notes")
+    });
+
+    // 调度 Agent 判定子任务完成（它不持有子任务）。
+    s.json_as(
+        Some(&t4),
+        &["task", "report", &j1, "done", "--result", "过了"],
+    );
+    wait_until("调度 Agent 收到子任务结束通知", || {
+        got(&s, "r4", &format!("{j1}「子任务一」完成"))
+    });
+    assert!(
+        !got(&s, "r1", &format!("{j1}「子任务一」完成")),
+        "创建者不收子任务的完成通知"
+    );
+    // 最后一个子任务结束，需求自动完成并通知创建者。
+    s.json_as(
+        Some(t3),
+        &["task", "report", &j2, "done", "--result", "好了"],
+    );
+    wait_until("创建者收到需求完成通知", || {
+        got(&s, "r1", "j1「需求甲」完成，运行 tbus task get j1 取结果")
+    });
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "done");
+    assert_eq!(s.json(&["task", "get", "j1"])["collected"], true);
+    // 调度 Agent 不能手工结束需求。
+    assert_eq!(
+        s.err_as(Some(&t4), &["task", "report", "j1", "done"]).1["kind"],
+        "not_dispatchable"
+    );
+}
+
+#[test]
 fn a_silent_limit_must_be_a_positive_number_of_minutes() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");

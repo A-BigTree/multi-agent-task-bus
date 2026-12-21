@@ -47,10 +47,13 @@ pub fn busy(s: &Snapshot, agent_id: Id) -> bool {
 /// （链上的判定见 [`chain_held`]：重派过的排队任务在派发时就把子树交出去，
 /// 首派仍等领取），它的持有者就是经手人；一路没人持有就是创建者；
 /// 都没有就是操作者。找到的 Agent 已经不在，也当操作者。
+///
+/// 需求任务对经手人透明（2026-12-21）：调度 Agent 领取需求只是当监控代理，
+/// 不接管子树，创建者仍经手需求下的任务。
 pub fn manager_of(s: &Snapshot, task_id: Id) -> Caller {
     let task = s.tasks.get(&task_id);
     let start = task.and_then(|t| t.parent_id).unwrap_or(task_id);
-    answer_of(s, held_holder_upward(s, start), task)
+    answer_of(s, held_holder_upward(s, start, true), task)
 }
 
 /// 上级：把任务派出去的那一方。
@@ -61,7 +64,7 @@ pub fn superior_of(s: &Snapshot, task_id: Id) -> Caller {
     let task = s.tasks.get(&task_id);
     let held = task
         .and_then(|t| t.parent_id)
-        .and_then(|parent| held_holder_upward(s, parent));
+        .and_then(|parent| held_holder_upward(s, parent, false));
     answer_of(s, held, task)
 }
 
@@ -149,7 +152,8 @@ fn chain_held(t: &Task) -> bool {
 
 /// 从 `start` 沿 `parent_id` 往上找第一个被持有的任务，返回它的持有者
 /// （链上的「被持有」见 [`chain_held`]）；走过的编号记下来，遇到环就停。
-fn held_holder_upward(s: &Snapshot, start: Id) -> Option<Id> {
+/// `skip_req` 为真时跳过需求任务——经手人的推导用，上级的推导不跳过。
+fn held_holder_upward(s: &Snapshot, start: Id, skip_req: bool) -> Option<Id> {
     let mut seen = Vec::new();
     let mut cur = Some(start);
     while let Some(id) = cur {
@@ -158,7 +162,7 @@ fn held_holder_upward(s: &Snapshot, start: Id) -> Option<Id> {
         }
         seen.push(id);
         let Some(t) = s.tasks.get(&id) else { break };
-        if chain_held(t) {
+        if chain_held(t) && !(skip_req && t.task_type == TaskType::Req) {
             return t.assignee_id;
         }
         cur = t.parent_id;
@@ -394,6 +398,42 @@ mod tests {
         // 需求结束了：也没有。
         s.tasks.get_mut(&10).unwrap().state = TaskState::Done;
         assert_eq!(scheduler_of(&s, 10), None);
+    }
+
+    #[test]
+    fn a_requirements_scheduler_monitors_it_without_taking_the_subtree() {
+        let mut s = fixture();
+        // r1 建需求 j10 派给 r2（调度 Agent），r2 领取后持有 j10；r1 在下面建 j11。
+        let mut req = task(10, None, Some(1), Some(2), TaskState::Running);
+        req.task_type = TaskType::Req;
+        s.tasks.insert(10, req);
+        s.tasks
+            .insert(11, task(11, Some(10), Some(1), Some(3), TaskState::Running));
+        assert_eq!(manager_of(&s, 10), Caller(Some(1)), "需求对经手人透明");
+        assert_eq!(
+            manager_of(&s, 11),
+            Caller(Some(1)),
+            "创建者仍经手需求下的子任务，能继续拆分、派发"
+        );
+        assert_eq!(
+            superior_of(&s, 10),
+            Caller(Some(1)),
+            "需求结束通知发给创建者"
+        );
+        assert_eq!(
+            superior_of(&s, 11),
+            Caller(Some(2)),
+            "子任务结束通知发给调度 Agent"
+        );
+        assert_eq!(scheduler_of(&s, 10), Some(2));
+        assert!(
+            visible(&s, Caller(Some(2)), Target::Task(11)),
+            "调度 Agent 看得到整棵子树"
+        );
+        assert!(
+            visible(&s, Caller(Some(1)), Target::Task(11)),
+            "创建者经手需求，也看得到子树"
+        );
     }
 
     #[test]

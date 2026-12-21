@@ -29,7 +29,7 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 使用
 
-构建：`cargo build --release`，产物是 `target/release/tbus` 和 `target/release/tbus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`tbus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/tbus-plugin-herdr/`，脚本最后会打印现成的配置段。
+构建：`cargo build --release`，产物是 `target/release/tbus` 和 `target/release/tbus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`tbus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/tbus-plugin-herdr/`，没有配置文件时自动生成一份默认配置（已有的不动）；macOS 上脚本会给两个二进制去掉下载带来的隔离属性，重新运行即可直接用。安装后当前终端需先执行脚本提示的 `source ~/.zshrc`（或新开终端）才能用 `tbus`。
 
 发版：从 master 开 `release/vX.Y.Z` 分支，在 `docs/releases/vX.Y.Z.md` 写版本说明，开 PR 合入 master；合并后 Release 工作流自动校验、打包并创建 tag 和 GitHub Release（详见[发版说明](docs/releases/README.md)）。
 
@@ -41,7 +41,7 @@ silent_timeout = 30             # 任务多久没有一点动静就先探一次�
 renotify_timeout = 5            # 结果通知送达后上级多久没取走就再通知一次（分钟），缺省 5
 
 [plugin.herdr-core]
-command = ["/absolute/path/to/tbus-plugin-herdr"]  # 插件的拉起命令；装到 PATH 上可只写名字
+command = ["tbus-plugin-herdr"]  # 插件的拉起命令：裸名先找 <根目录>/plugins/<名>/<名> 或 <根目录>/plugins/<名>，再按 PATH 找；带 / 的路径原样使用
 detect = "HC_TERMINAL_ID"       # 总线靠这个变量认调用方是谁（见下）
 hc = "hc"                       # herdr 运行时的命令行入口，缺省就是 hc
 ready_timeout = 30              # 拉起之后等 Agent 就绪的秒数，缺省 30

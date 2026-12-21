@@ -125,6 +125,30 @@ j2 排队中：写接口
 
 `--scheduler` 有三种写法：种类名是新拉起一个（`--cwd` 必须给），`r<n>` 是用已有的 Agent，`self` 是调用方自己当调度 Agent。后续的任务都挂在需求之下（任意深度）。需求被领取之后，它下面的任务就在调度模式里：执行方用 `tbus task note <j> "进度或结果"` 上报，总线把每条上报通知给调度 Agent，由调度 Agent（或者更有上下文的上级）读附注、分析产物，用 `tbus task report` 判定任务有没有完成。这是约定而不是限制，`report` 对执行方照常可用。`tbus req ls` 列出每个需求和它全部后代的进度。
 
+以 r1（主控）建需求 j1 派给 r2（调度 Agent）为例，它和子任务、执行方的关系：
+
+```mermaid
+flowchart TD
+    r1["r1 创建者（主控）"] -->|req init 建需求 j1| j1["j1 需求"]
+    r1 -->|指定调度 Agent| r2["r2 调度 Agent"]
+    r2 -->|领取 j1| j1
+    r1 -->|task add --under j1| j2["j2 子任务"]
+    r1 -->|task add --under j1| j3["j3 子任务"]
+    j1 -->|任意深度的后代| j2
+    j1 -->|任意深度的后代| j3
+    r1 -->|派发| r3["r3 执行 Agent"]
+    r1 -->|派发| r4["r4 执行 Agent"]
+    j2 -->|交付| r3
+    j3 -->|交付| r4
+    r3 -->|task note 上报| r2
+    r4 -->|task note 上报| r2
+    r2 -->|读附注、task report 判定| j2
+    r2 -->|读附注、task report 判定| j3
+    j2 -->|子任务结束通知| r2
+    j3 -->|子任务结束通知| r2
+    j1 -->|子任务全结束后自动完成，通知 r1| r1
+```
+
 ### 接入看板
 
 看板不经过命令行，直接连常驻进程的 socket（`~/.task-bus/run/tbus.sock`）发 JSON-RPC 2.0 请求：一行一条 JSON，写一行请求、读一行回复。不需要先 `hello`；请求里不带身份变量，调用方就是操作者，看得到整本账。`tbus schema` 输出的 OpenRPC 文档是接口的契约。

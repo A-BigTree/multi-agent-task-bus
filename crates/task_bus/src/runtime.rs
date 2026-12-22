@@ -1213,12 +1213,11 @@ impl Core {
                 CheckOutcome::Unknown => {
                     // 上级是操作者或已经不在了就没处说，这一期只记检查——
                     // 不然每个节拍都要再问一次插件（真 `hc` 是要拉子进程的）。
-                    let Some(to) = notify::reachable(&s, rules::superior_of(&s, check.task).0)
-                    else {
-                        self.record_check(check.task).await;
+                    let Some(t) = s.tasks.get(&check.task) else {
                         continue;
                     };
-                    let Some(t) = s.tasks.get(&check.task) else {
+                    let Some(to) = notify::superior_to_notify(&s, t) else {
+                        self.record_check(check.task).await;
                         continue;
                     };
                     notices.push(Notice {

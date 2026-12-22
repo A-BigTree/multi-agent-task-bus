@@ -39,6 +39,7 @@
 | `tbus task notes <j>` | 看一条任务下的附注 |
 | `tbus server status` | 看常驻进程和各插件的状态 |
 | `tbus server stop` | 让常驻进程退出 |
+| `tbus server restart` | 重启常驻进程，让改过的配置生效 |
 | `tbus schema` | 打印 OpenRPC 文档 |
 
 ## tbus agent create
@@ -162,7 +163,10 @@
 后续的任务用 `tbus task add <标题> --summary <简述> --under <j>` 挂在它
 下面，任意深度。
 
-什么时候用：一件需求要分给多个 Agent 做，由一个调度 Agent 负责安排和判定。
+什么时候用：一件需求要分给多个 Agent 做，由一个调度 Agent 负责监控和
+判定。调度 Agent 是创建者派出的监控代理：领取需求后只负责读附注、判定
+子任务，不接管子树的拆分——创建者仍可在需求下建任务、派发任务，子任务
+的结束通知发给调度 Agent，需求结束的通知发给创建者。
 
 `--json` 后的字段：`task`（同 `tbus task add` 的返回）、`scheduler`（同
 `tbus agent create` 的返回）。
@@ -195,8 +199,9 @@
   用 `tbus task report <j> done` 或 `tbus task report <j> failed` 判定。判定
   权可以下放：任务的上下文在中间那层 Agent 手里时，由它判定自己子树里的
   任务。
-- 需求本身由调度 Agent 用 `tbus task report <j> done` 结束，子任务要先
-  全部结束。
+- 需求本身不用手工申报：子任务全部完成时总线自动把需求标成 `done`（有没
+  做成的标成 `failed`），并通知需求的创建者来取结果；对需求 `report` 会
+  报 `not_dispatchable`。
 
 ## tbus task add
 
@@ -346,7 +351,9 @@
 - `--result-file <文件>`：结果从文件读，`-` 是标准输入；和 `--result <文字>`
   二选一。
 
-做什么：申报进度，只有持有者能报。结束之后再报报 `not_open`（退出码 9）；
+做什么：申报进度，只有持有者能报；调度 Agent 可以申报所属需求子树里的
+任务（不持有也能判定）。需求不能手工申报（`not_dispatchable`），状态由
+子任务推导。结束之后再报报 `not_open`（退出码 9）；
 父任务报 `done` 前子任务必须全部结束，否则 `children_pending`（退出码 9）；
 前置还没完成的排队任务不能开始干，报 `prereqs_pending`（退出码 9）——等
 前置齐了总线会自己把通知送过来。申报结束之后，总线会把派给这个实例的
@@ -440,6 +447,21 @@
 成功，`--json` 后返回 `{"stopped": false}`。收摊用这条命令，别直接 kill。
 
 什么时候用：这个根目录的活全部干完了，或者要换根目录之前。
+
+## tbus server restart
+
+用法：tbus server restart
+
+参数：无。
+
+做什么：停掉常驻进程，再按当前的配置拉起一个新的，返回新进程的状态（字段同
+`tbus server status`）。没有常驻进程时直接拉起一个。**不停 Agent 实例**——hc
+终端照常活着；在途请求会失败，重要操作别在重启时做。
+
+什么时候用：改过 `config/config.toml`（插件命令、Agent 种类、超时等）之后。
+配置只在常驻进程启动时读一次，不重启不生效。
+
+`--json` 后的字段：同 `tbus server status`。
 
 ## tbus schema
 

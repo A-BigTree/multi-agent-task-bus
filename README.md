@@ -29,7 +29,7 @@ A task bus for multi-agent systems: the todo list is the only goal, agents never
 
 ## 使用
 
-构建：`cargo build --release`，产物是 `target/release/tbus` 和 `target/release/tbus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`tbus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/tbus-plugin-herdr/`，脚本最后会打印现成的配置段。
+构建：`cargo build --release`，产物是 `target/release/tbus` 和 `target/release/tbus-plugin-herdr`。也可以在 GitHub 的 Releases 页下载对应平台的发布包：解压后运行 `./install.sh`——`tbus` 装到应用根目录 `~/.task-bus/bin/` 并自动加入 PATH，插件装到 `~/.task-bus/plugins/tbus-plugin-herdr/`，没有配置文件时自动生成一份默认配置（已有的不动）；macOS 上脚本会给两个二进制去掉下载带来的隔离属性，重新运行即可直接用。安装后当前终端需先执行脚本提示的 `source ~/.zshrc`（或新开终端）才能用 `tbus`。
 
 发版：从 master 开 `release/vX.Y.Z` 分支，在 `docs/releases/vX.Y.Z.md` 写版本说明，开 PR 合入 master；合并后 Release 工作流自动校验、打包并创建 tag 和 GitHub Release（详见[发版说明](docs/releases/README.md)）。
 
@@ -41,7 +41,7 @@ silent_timeout = 30             # 任务多久没有一点动静就先探一次�
 renotify_timeout = 5            # 结果通知送达后上级多久没取走就再通知一次（分钟），缺省 5
 
 [plugin.herdr-core]
-command = ["/absolute/path/to/tbus-plugin-herdr"]  # 插件的拉起命令；装到 PATH 上可只写名字
+command = ["tbus-plugin-herdr"]  # 插件的拉起命令：裸名先找 <根目录>/plugins/<名>/<名> 或 <根目录>/plugins/<名>，再按 PATH 找；带 / 的路径原样使用
 detect = "HC_TERMINAL_ID"       # 总线靠这个变量认调用方是谁（见下）
 hc = "hc"                       # herdr 运行时的命令行入口，缺省就是 hc
 ready_timeout = 30              # 拉起之后等 Agent 就绪的秒数，缺省 30
@@ -64,9 +64,10 @@ start = ["--no-notify"]         # 透传给运行时的额外参数：拉起终�
 |---|---|
 | `tbus server status` | 看常驻进程的 pid、已运行时长和各插件的状态（`starting`/`ready`/`down`/`unavailable`）。没在跑会顺手拉起再报 |
 | `tbus server stop` | 让常驻进程回完当前请求后优雅退出；没在跑也返回成功。**不停 Agent 实例**——hc 终端照常活着 |
+| `tbus server restart` | 停掉常驻进程并按当前配置拉起一个新的，返回新进程状态；**不停 Agent 实例**。改了 `config.toml` 之后用它让配置生效 |
 | `tbus serve` | 常驻进程本体（隐藏命令，自动拉起内部用的；想前台看日志可以手动跑） |
 
-`stop` 之后再跑任何 `tbus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。日志在 `~/.task-bus/logs/`：常驻进程写 `tbus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
+`stop` 之后再跑任何 `tbus` 命令，客户端会再次自动拉起——停常驻进程不影响 Agent 干活，只在换根目录/换身份时才需要。配置只在常驻进程启动时读一次，改了 `config/config.toml` 用 `tbus server restart` 生效。日志在 `~/.task-bus/logs/`：常驻进程写 `tbus.log`，每个插件写 `plugin-<名字>.log`，排查问题先看这两个文件。
 
 主控的流程。主控在自己所在运行时的终端里调 `tbus`，总线检测出运行时，把它登记成 `r1`（下面的输出是真实格式）：
 
@@ -123,6 +124,29 @@ j2 排队中：写接口
 ```
 
 `--scheduler` 有三种写法：种类名是新拉起一个（`--cwd` 必须给），`r<n>` 是用已有的 Agent，`self` 是调用方自己当调度 Agent。后续的任务都挂在需求之下（任意深度）。需求被领取之后，它下面的任务就在调度模式里：执行方用 `tbus task note <j> "进度或结果"` 上报，总线把每条上报通知给调度 Agent，由调度 Agent（或者更有上下文的上级）读附注、分析产物，用 `tbus task report` 判定任务有没有完成。这是约定而不是限制，`report` 对执行方照常可用。`tbus req ls` 列出每个需求和它全部后代的进度。
+
+以 r1（主控）建需求 j1 派给 r2（调度 Agent）为例：
+
+```mermaid
+flowchart TD
+    r1{{"r1 创建者（主控）"}}
+    r2{{"r2 调度 Agent"}}
+    r3{{"r3 执行方"}}
+    r4{{"r4 执行方"}}
+    j1["j1 需求"]
+    j2["j2 子任务"]
+    j3["j3 子任务"]
+    j1 -->|子任务| j2
+    j1 -->|子任务| j3
+    r1 -. req init 建需求并派给 r2 .-> j1
+    r1 -. task add 拆分派发 .-> j2
+    r1 -. task add 拆分派发 .-> j3
+    r2 -. 领取并监控 .-> j1
+    r2 -. task report 判定 .-> j2
+    r2 -. task report 判定 .-> j3
+    r3 -. 领取执行 .-> j2
+    r4 -. 领取执行 .-> j3
+```
 
 ### 接入看板
 

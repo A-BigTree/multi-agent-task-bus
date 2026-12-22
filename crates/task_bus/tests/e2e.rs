@@ -23,6 +23,30 @@ fn the_first_command_starts_the_daemon_and_stop_ends_it() {
 }
 
 #[test]
+fn a_restart_reloads_the_config_under_a_new_daemon() {
+    let s = Session::new();
+    s.config("ok");
+    let before = s.json(&["server", "status"]);
+    assert_eq!(before["plugins"][0]["state"], "ready");
+    // 改配置：插件换成握手不过的模式，重启之后才生效。
+    s.config("bad-version");
+    let after = s.json(&["server", "restart"]);
+    assert_ne!(after["pid"], before["pid"], "换了新的常驻进程");
+    assert_eq!(after["plugins"][0]["state"], "unavailable", "新配置生效了");
+    assert_eq!(s.json(&["server", "status"])["pid"], after["pid"]);
+}
+
+#[test]
+fn a_restart_without_a_running_daemon_starts_one() {
+    let s = Session::new();
+    s.config("ok");
+    let started = s.json(&["server", "restart"]);
+    assert_eq!(started["plugins"][0]["state"], "ready");
+    assert!(s.paths().socket.exists());
+    s.json(&["server", "stop"]);
+}
+
+#[test]
 fn a_second_daemon_on_the_same_root_leaves_at_once() {
     let s = Session::new();
     s.config("ok");
@@ -1300,6 +1324,51 @@ fn rehanding_a_parent_hands_over_its_whole_subtree() {
 }
 
 #[test]
+fn a_task_assigned_to_itself_is_not_reported_back_to_the_assignee() {
+    let mut s = Session::new();
+    let (r2, _) = master_and_worker(&mut s, "ok");
+    // 执行 Agent r2 建任务派给自己，领了干完申报。
+    s.as_terminal(Some("t2"));
+    s.json(&["task", "add", "写接口", "--summary", "s", "--to", &r2]);
+    s.json(&["task", "next"]);
+    s.json(&["task", "report", "j1", "done", "--result", "写好了"]);
+    // 通知循环节拍 100ms，等几个节拍确认不会冒出给自己的完成通知。
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !got(&s, "r2", "完成，运行 tbus task get j1"),
+        "派给自己的任务结束了不用再通知自己：{:?}",
+        delivered_to(&s, "r2")
+    );
+    assert_eq!(s.json(&["task", "get", "j1"])["result"], "写好了");
+}
+
+#[test]
+fn a_bare_plugin_name_is_launched_from_the_root_plugins_dir() {
+    let mut s = Session::new();
+    let nested = s.paths().root.join("plugins/fake");
+    std::fs::create_dir_all(&nested).unwrap();
+    let target = nested.join("fake");
+    std::fs::copy(fake_plugin_exe(), &target).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        s.paths().config,
+        "[plugin.fake]\ncommand = ['fake', '--fake-plugin', 'ok']\n",
+    )
+    .unwrap();
+    std::fs::write(s.fake_dir().join("agents"), "t1\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let agent = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    assert_eq!(
+        agent["runtime_id"], "t2",
+        "裸名插件从根目录 plugins/ 拉起并完成握手"
+    );
+}
+
+#[test]
 fn an_ended_task_is_pushed_to_the_superior_until_it_is_taken() {
     let mut s = Session::new();
     let (r2, _) = master_and_worker(&mut s, "ok");
@@ -1359,6 +1428,99 @@ fn a_workers_note_reaches_the_scheduler_of_its_requirement() {
             .iter()
             .any(|d| d["text"].as_str().unwrap().contains("有新附注")),
         "执行方自己写的附注不会再通知它自己"
+    );
+}
+
+#[test]
+fn a_requirement_scheduler_monitors_and_the_creator_keeps_splitting_tasks() {
+    let mut s = Session::new();
+    s.config("ok");
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\nt4\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let r2 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    let r3 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    // r1 建需求，新拉一个调度 Agent r4；它领取 j1 后成为调度 Agent。
+    let opened = s.json(&[
+        "req",
+        "init",
+        "需求甲",
+        "--summary",
+        "s",
+        "--scheduler",
+        "echo",
+        "--cwd",
+        "/repo",
+    ]);
+    let t4 = opened["scheduler"]["runtime_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.json_as(Some(&t4), &["task", "next"]);
+    // r4 持有需求后，r1 仍能在需求下拆分、派发任务。
+    let j1 = s.json(&[
+        "task",
+        "add",
+        "子任务一",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        r2["id"].as_str().unwrap(),
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let j2 = s.json(&[
+        "task",
+        "add",
+        "子任务二",
+        "--summary",
+        "s",
+        "--under",
+        "j1",
+        "--to",
+        r3["id"].as_str().unwrap(),
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let t2 = r2["runtime_id"].as_str().unwrap();
+    let t3 = r3["runtime_id"].as_str().unwrap();
+    s.json_as(Some(t2), &["task", "next"]);
+    s.json_as(Some(t3), &["task", "next"]);
+    // 执行方写附注：调度 Agent 收到上报。
+    s.json_as(Some(t2), &["task", "note", &j1, "做完了"]);
+    wait_until("调度 Agent 收到上报", || {
+        got(&s, "r4", "有新的上报，运行 tbus task notes")
+    });
+
+    // 调度 Agent 判定子任务完成（它不持有子任务）。
+    s.json_as(
+        Some(&t4),
+        &["task", "report", &j1, "done", "--result", "过了"],
+    );
+    wait_until("调度 Agent 收到子任务结束通知", || {
+        got(&s, "r4", &format!("{j1}「子任务一」完成"))
+    });
+    assert!(
+        !got(&s, "r1", &format!("{j1}「子任务一」完成")),
+        "创建者不收子任务的完成通知"
+    );
+    // 最后一个子任务结束，需求自动完成并通知创建者。
+    s.json_as(
+        Some(t3),
+        &["task", "report", &j2, "done", "--result", "好了"],
+    );
+    wait_until("创建者收到需求完成通知", || {
+        got(&s, "r1", "j1「需求甲」完成，运行 tbus task get j1 取结果")
+    });
+    assert_eq!(s.json(&["task", "get", "j1"])["state"], "done");
+    assert_eq!(s.json(&["task", "get", "j1"])["collected"], true);
+    // 调度 Agent 不能手工结束需求。
+    assert_eq!(
+        s.err_as(Some(&t4), &["task", "report", "j1", "done"]).1["kind"],
+        "not_dispatchable"
     );
 }
 

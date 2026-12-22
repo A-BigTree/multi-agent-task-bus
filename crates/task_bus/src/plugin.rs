@@ -574,6 +574,36 @@ impl Host {
     }
 }
 
+/// 拉起命令里写的程序怎么找：带路径分隔符的原样用；裸名先看根目录下的
+/// `plugins/<名>/<名>`、`plugins/<名>`（安装脚本把插件装在这里），都没有就
+/// 交回原名，按 `PATH` 找。
+fn resolve_program(program: &str, root: &Path) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
+    }
+    let plugins = root.join("plugins");
+    let candidates = [plugins.join(program).join(program), plugins.join(program)];
+    for candidate in candidates {
+        if is_executable(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from(program)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// 一个插件从拉起到握手的整件事，在单独的任务里做。
 struct Launch {
     name: String,
@@ -641,13 +671,14 @@ impl Launch {
         let Some((program, args)) = self.config.command.split_first() else {
             return Err("配置里没有拉起命令".into());
         };
+        let program = resolve_program(program, &self.root);
         let log = self.log_dir.join(format!("plugin-{}.log", self.name));
         let log_file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
             .map_err(|error| format!("插件日志 {} 打不开：{error}", log.display()))?;
-        let mut command = Command::new(program);
+        let mut command = Command::new(&program);
         command
             .args(args)
             .stdin(Stdio::piped())
@@ -827,5 +858,37 @@ mod tests {
             Duration::from_millis(60_000),
             "翻倍翻到头是最长 60 秒"
         );
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_program_name_is_found_under_the_root_plugins_dir() {
+        let root = std::env::temp_dir().join(format!("bus-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // 含分隔符的原样用，不去 plugins/ 里找。
+        assert_eq!(
+            resolve_program("/opt/x/tbus-plugin-herdr", &root),
+            PathBuf::from("/opt/x/tbus-plugin-herdr")
+        );
+        // 裸名先看 plugins/<名>/<名>，没有再看 plugins/<名>，都没有就交回原名走 PATH。
+        assert_eq!(
+            resolve_program("tbus-plugin-herdr", &root),
+            PathBuf::from("tbus-plugin-herdr")
+        );
+        let direct = root.join("plugins/tbus-plugin-herdr");
+        executable(&direct);
+        assert_eq!(resolve_program("tbus-plugin-herdr", &root), direct);
+        let nested = root.join("plugins/other/other");
+        executable(&nested);
+        assert_eq!(resolve_program("other", &root), nested);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

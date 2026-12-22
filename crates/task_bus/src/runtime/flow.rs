@@ -6,13 +6,13 @@
 use std::collections::VecDeque;
 
 use crate::model::{
-    AgentState, Caller, Error, Event, Id, Note, Task, TaskState, agent_addr, task_addr,
+    AgentState, Caller, Error, Event, Id, Note, Task, TaskState, TaskType, agent_addr, task_addr,
 };
 use crate::runtime::rules::{self, Target};
 use crate::store::{Change, Snapshot};
 
 #[cfg(test)]
-use crate::model::{Agent, AgentOrigin, TaskType};
+use crate::model::{Agent, AgentOrigin};
 
 /// 简述最多 50 个字。
 pub const SUMMARY_MAX: usize = 50;
@@ -220,8 +220,26 @@ pub fn report(
         .tasks
         .get(&task_id)
         .ok_or_else(|| Error::NotFound(task_addr(task_id)))?;
-    if t.assignee_id != Some(holder) {
+    let scheduler = rules::requirement_of(s, task_id)
+        .and_then(|req| rules::scheduler_of(s, req))
+        .is_some_and(|who| {
+            who == holder
+                && s.tasks
+                    .get(&task_id)
+                    .is_some_and(|t| t.task_type != TaskType::Req)
+        });
+    if t.assignee_id != Some(holder) && !scheduler {
         return Err(Error::NotFound(task_addr(task_id)));
+    }
+    if t.task_type == TaskType::Req {
+        return Err(conflict(
+            "not_dispatchable",
+            format!(
+                "{} 是需求，状态由子任务推导，不用手工申报",
+                task_addr(task_id)
+            ),
+            "子任务全部结束后需求会自动完成；要中止就取消它",
+        ));
     }
     if !matches!(
         to,
@@ -598,7 +616,9 @@ fn descendants_of(s: &Snapshot, root: Id) -> Vec<Id> {
 /// 有持有者的任务跟着申报和派发走，这里只推导没被领取的。
 fn derive(current: &Snapshot, id: Id, now: i64) -> Option<(Task, String)> {
     let t = current.tasks.get(&id)?;
-    if t.assignee_id.is_some() {
+    // 被持有的任务不推导；需求例外（2026-12-21）：调度 Agent 持有需求只是
+    // 监控，需求的状态照常由子任务推导。
+    if t.assignee_id.is_some() && t.task_type != TaskType::Req {
         return None;
     }
     let prereqs_done = t.after_ids.iter().all(|p| {
@@ -1092,6 +1112,69 @@ mod tests {
         s.tasks.get_mut(&2).unwrap().state = TaskState::Done;
         assert_eq!(container(&settle(&s, &[2], 3)), Some(TaskState::Done));
         assert_eq!(settle(&s, &[], 4).len(), 0);
+    }
+
+    #[test]
+    fn a_requirement_derives_its_state_from_children_even_when_its_scheduler_holds_it() {
+        let mut s = Snapshot::default();
+        let mut req = task(0, None, Some(1), Some(2), TaskState::Running);
+        req.task_type = TaskType::Req;
+        s.tasks.insert(0, req);
+        s.tasks
+            .insert(1, task(1, Some(0), Some(1), Some(3), TaskState::Done));
+        let changes = settle(&s, &[1], 5);
+        let done = changes
+            .iter()
+            .find_map(|c| c.task().filter(|t| t.id == 0))
+            .expect("子任务全完成后需求自动推导");
+        assert_eq!(
+            (done.state, done.ended_time),
+            (TaskState::Done, Some(5)),
+            "被调度 Agent 持有的需求也照常从子任务推导"
+        );
+        s.tasks.get_mut(&1).unwrap().state = TaskState::Failed;
+        let failed_changes = settle(&s, &[1], 6);
+        let failed = failed_changes
+            .iter()
+            .find_map(|c| c.task().filter(|t| t.id == 0))
+            .unwrap();
+        assert_eq!(failed.state, TaskState::Failed);
+        // 还没有子任务时不动。
+        let mut empty = Snapshot::default();
+        let mut req = task(0, None, Some(1), Some(2), TaskState::Running);
+        req.task_type = TaskType::Req;
+        empty.tasks.insert(0, req);
+        assert!(settle(&empty, &[0], 7).is_empty());
+    }
+
+    #[test]
+    fn a_requirement_is_not_reported_by_hand_and_its_scheduler_may_report_its_tasks() {
+        let mut s = Snapshot::default();
+        s.agents
+            .insert(2, agent(2, AgentOrigin::Created, Some(1), None));
+        s.agents
+            .insert(3, agent(3, AgentOrigin::Created, Some(1), None));
+        let mut req = task(0, None, Some(1), Some(2), TaskState::Running);
+        req.task_type = TaskType::Req;
+        s.tasks.insert(0, req);
+        s.tasks
+            .insert(1, task(1, Some(0), Some(1), Some(3), TaskState::Running));
+        let err = report(&s, 0, 2, TaskState::Done, None, None, 1).unwrap_err();
+        assert_eq!(err.rpc().kind, "not_dispatchable", "需求不能手工结束");
+        // 调度 Agent r2 不是 j1 的持有者，但能判定它。
+        let changes = report(&s, 1, 2, TaskState::Done, None, Some("过了".into()), 2).unwrap();
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            Change::Task(t, _) if t.id == 1 && t.state == TaskState::Done
+        )));
+        // 既不是持有者也不是调度 Agent 的，照旧不行。
+        assert_eq!(
+            report(&s, 1, 9, TaskState::Done, None, None, 3)
+                .unwrap_err()
+                .rpc()
+                .kind,
+            "not_found"
+        );
     }
 
     #[test]

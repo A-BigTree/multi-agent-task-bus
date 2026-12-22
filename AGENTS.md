@@ -1,6 +1,6 @@
 # AGENTS.md — 给在本仓库工作的 AI 代理的须知
 
-多 Agent 任务总线（命令 `bus`）：以需求任务为中心串联多个 Agent 的协作。主控只管建任务和等结果，执行 Agent 只管领任务和申报，SQLite 账本是唯一记录；运行时差异全部收在插件里。需求纪要在 `docs/discussions/`，技术设计（权威）在 `docs/superpowers/specs/2026-12-10-task-bus-design.md`，2026-12-15 的修订（改名 `tbus`、`--arg`、查询接口、需求与调度模式、推送通知取代 `wait`）在 `docs/superpowers/specs/2026-12-15-tbus-req-design.md`，插件协议长期文档在 `docs/references/plugin-protocol.md`。
+多 Agent 任务总线（命令 `bus`）：以需求任务为中心串联多个 Agent 的协作。主控只管建任务和等结果，执行 Agent 只管领任务和申报，SQLite 账本是唯一记录；运行时差异全部收在插件里。需求纪要在 `docs/discussions/`，技术设计（权威）在 `docs/superpowers/specs/2026-12-10-task-bus-design.md`，2026-12-15 的修订（改名 `tbus`、`--arg`、查询接口、需求与调度模式、推送通知取代 `wait`）在 `docs/superpowers/specs/2026-12-15-tbus-req-design.md`，2026-12-21 对需求与调度 Agent 定位的修订在 `docs/superpowers/specs/2026-12-21-req-scheduler-design.md`，插件协议长期文档在 `docs/references/plugin-protocol.md`。
 
 ## 硬性约定
 

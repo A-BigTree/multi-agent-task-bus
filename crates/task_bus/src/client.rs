@@ -22,6 +22,9 @@ use crate::rpc::RpcError;
 /// 等常驻进程把套接字摆出来的上限。
 const DAEMON_WAIT: Duration = Duration::from_secs(15);
 
+/// 重启时等旧常驻进程收摊的上限。
+const RESTART_WAIT: Duration = Duration::from_secs(10);
+
 /// 不是我们拉起的常驻进程：锁一直空着又没留下原因，过了这么久就认定它死了。
 const DEAD_SILENCE: Duration = Duration::from_secs(1);
 
@@ -54,6 +57,45 @@ pub fn stop(paths: &Paths) -> Result<Value, RpcError> {
         handshake(&mut conn).await?;
         conn.call("server.stop", json!({})).await
     })
+}
+
+/// 重启常驻进程：让它退出、等它收摊，再按当前配置拉起一个新的并报状态。
+///
+/// 配置只在常驻进程启动时读一次，改了配置用这条。先停掉旧的，等套接字消失
+/// （最多 [`RESTART_WAIT`]），再走 [`call`] 的自动拉起路径；回来还是同一个
+/// pid 说明旧的没退干净，等一会儿再问，直到换了进程。
+pub fn restart(paths: &Paths) -> Result<Value, RpcError> {
+    let old_pid = if paths.socket.exists() {
+        Some(call(paths, "server.status", json!({}))?["pid"].clone())
+    } else {
+        None
+    };
+    stop(paths)?;
+    let deadline = Instant::now() + RESTART_WAIT;
+    while paths.socket.exists() {
+        if Instant::now() >= deadline {
+            return Err(RpcError::new(
+                "unavailable",
+                "等旧常驻进程退出超时",
+                "看一眼 logs/tbus.log 里有没有线索",
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
+    loop {
+        let status = call(paths, "server.status", json!({}))?;
+        if old_pid.as_ref().is_none_or(|pid| status["pid"] != *pid) {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(RpcError::new(
+                "unavailable",
+                "旧的常驻进程还没退干净，重试一次",
+                "",
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// 每次调用起一个独立的运行时：客户端进程一辈子就发一两把请求。

@@ -94,6 +94,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: 按 tag 注入版本号
+        shell: bash
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          # 发版 PR 不用改 Cargo.toml：版本号取自分支名/tag，只改这次构建的工作区。
+          ver="${TAG#v}"
+          for file in crates/task_bus/Cargo.toml crates/task_bus_herdr/Cargo.toml; do
+            sed -i.bak "s/^version = \".*\"/version = \"${ver}\"/" "$file"
+            rm -f "$file.bak"
+          done
+          grep -n '^version' crates/task_bus/Cargo.toml crates/task_bus_herdr/Cargo.toml
       - name: Build (release)
         run: cargo build --release --workspace --target ${{ matrix.target }}
       - name: Package

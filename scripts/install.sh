@@ -21,9 +21,15 @@ if [ ! -x "$here/bin/tbus" ] || [ ! -x "$here/plugins/$plugin_dir/tbus-plugin-he
 fi
 
 mkdir -p "$root/bin" "$root/plugins/$plugin_dir"
-cp "$here/bin/tbus" "$root/bin/"
-cp "$here/plugins/$plugin_dir/tbus-plugin-herdr" "$root/plugins/$plugin_dir/"
-chmod +x "$root/bin/tbus" "$root/plugins/$plugin_dir/tbus-plugin-herdr"
+# 先拷到同目录的临时文件再改名：直接覆盖已存在的二进制会复用同一个 inode，
+# macOS 的代码签名缓存还记着旧文件的校验结果，会以「签名无效」把它 SIGKILL。
+install_bin() {
+    cp "$1" "$2.new.$$"
+    chmod +x "$2.new.$$"
+    mv -f "$2.new.$$" "$2"
+}
+install_bin "$here/bin/tbus" "$root/bin/tbus"
+install_bin "$here/plugins/$plugin_dir/tbus-plugin-herdr" "$root/plugins/$plugin_dir/tbus-plugin-herdr"
 
 # macOS 下载的文件带隔离属性，Gatekeeper 会拦住未签名的二进制；装好就去掉。
 if command -v xattr >/dev/null 2>&1; then
@@ -88,5 +94,5 @@ else
     echo "或者新开一个终端。"
 fi
 echo
-echo "下一步：按需编辑 $config，在 [plugin.herdr-core.agent.<种类>] 下补上执行 Agent 的种类，"
+echo "下一步：按需编辑 ${config}，在 [plugin.herdr-core.agent.<种类>] 下补上执行 Agent 的种类，"
 echo "然后运行 tbus。"

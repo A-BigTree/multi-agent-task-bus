@@ -88,5 +88,5 @@ else
     echo "或者新开一个终端。"
 fi
 echo
-echo "下一步：按需编辑 $config，在 [plugin.herdr-core.agent.<种类>] 下补上执行 Agent 的种类，"
+echo "下一步：按需编辑 ${config}，在 [plugin.herdr-core.agent.<种类>] 下补上执行 Agent 的种类，"
 echo "然后运行 tbus。"

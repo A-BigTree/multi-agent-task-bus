@@ -451,7 +451,8 @@ impl Store {
         .bind(task_id)
         .bind(holder)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .flatten();
         Ok(time)
     }
 
@@ -463,7 +464,8 @@ impl Store {
         .bind(task_id)
         .bind(author)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .flatten();
         Ok(time)
     }
 }
@@ -482,6 +484,29 @@ mod tests {
                 .await
                 .unwrap();
         rows.into_iter().map(|(_, name)| name).collect()
+    }
+
+    #[tokio::test]
+    async fn no_report_or_note_means_no_time_not_zero() {
+        let store = Store::open_memory().await.unwrap();
+        let t = store
+            .insert_task(&TaskDraft {
+                title: "写接口".into(),
+                summary: "补增删改查".into(),
+                ..TaskDraft::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.last_report_ms(t.id, 2).await.unwrap(),
+            None,
+            "一次申报都没有，不能当成 0 时刻申报过"
+        );
+        assert_eq!(
+            store.last_note_ms(t.id, 2).await.unwrap(),
+            None,
+            "一条附注都没有，不能当成 0 时刻写过附注"
+        );
     }
 
     #[tokio::test]

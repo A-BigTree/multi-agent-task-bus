@@ -66,6 +66,8 @@ pub struct Core {
     retry: std::sync::Mutex<BTreeMap<Id, (Instant, u32)>>,
     /// 正在送通知的实例：一个实例同时最多一条在途。
     delivering: std::sync::Mutex<BTreeSet<Id>>,
+    /// 附注通知正在送的任务：一条附注只送一次，送成之前重扫账本也不重复发。
+    notes_inflight: std::sync::Mutex<BTreeSet<Id>>,
     /// 自己的弱引用，[`Core::pump`] 用它把送通知的循环挂到 `Arc` 上。
     self_ref: Weak<Core>,
 }
@@ -121,6 +123,7 @@ impl Core {
             wake: tokio::sync::Notify::new(),
             retry: std::sync::Mutex::new(BTreeMap::new()),
             delivering: std::sync::Mutex::new(BTreeSet::new()),
+            notes_inflight: std::sync::Mutex::new(BTreeSet::new()),
             self_ref: self_ref.clone(),
         });
         Ok((core, incoming))
@@ -1238,12 +1241,29 @@ impl Core {
             if !self.retry_due(n.agent) {
                 continue;
             }
+            // 附注通知只按真写进账本的新附注发：先占住这条任务，送成前后
+            // 重扫账本不会把同一条附注再发一次。
+            if n.kind == NoticeKind::Notes
+                && !self
+                    .notes_inflight
+                    .lock()
+                    .expect("附注在途表的锁没被毒")
+                    .insert(n.task)
+            {
+                continue;
+            }
             let Some((plugin, runtime_id)) = s
                 .agents
                 .get(&n.agent)
                 .filter(|a| a.state != AgentState::Gone)
                 .map(|a| (a.runtime.clone(), a.runtime_id.clone().unwrap_or_default()))
             else {
+                if n.kind == NoticeKind::Notes {
+                    self.notes_inflight
+                        .lock()
+                        .expect("附注在途表的锁没被毒")
+                        .remove(&n.task);
+                }
                 continue;
             };
             let Ok(params) = serde_json::to_value(DeliverParams {
@@ -1251,6 +1271,12 @@ impl Core {
                 runtime_id,
                 text: n.text.clone(),
             }) else {
+                if n.kind == NoticeKind::Notes {
+                    self.notes_inflight
+                        .lock()
+                        .expect("附注在途表的锁没被毒")
+                        .remove(&n.task);
+                }
                 continue;
             };
             match self.plugins.call(&plugin, "deliver", params).await {
@@ -1272,6 +1298,12 @@ impl Core {
                     );
                     self.retry_backoff(n.agent);
                 }
+            }
+            if n.kind == NoticeKind::Notes {
+                self.notes_inflight
+                    .lock()
+                    .expect("附注在途表的锁没被毒")
+                    .remove(&n.task);
             }
         }
     }

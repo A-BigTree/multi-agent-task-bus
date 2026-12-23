@@ -94,6 +94,15 @@ pub fn scheduler_of(s: &Snapshot, requirement: Id) -> Option<Id> {
         .flatten()
 }
 
+/// 刚结束的需求（完成或失败）派出的调度 Agent：需求关闭后，它的子任务结束
+/// 仍归它管（2026-12-23 裁定）。还没结束、被取消或没派过的没有。
+pub fn closed_scheduler_of(s: &Snapshot, requirement: Id) -> Option<Id> {
+    let req = s.tasks.get(&requirement)?;
+    (req.task_type == TaskType::Req && matches!(req.state, TaskState::Done | TaskState::Failed))
+        .then_some(req.assignee_id)
+        .flatten()
+}
+
 /// 谁看得到什么。操作者看整本账；Agent 的范围是五条：
 ///
 /// 1. 它自己；
@@ -116,12 +125,15 @@ pub fn visible(s: &Snapshot, viewer: Caller, target: Target) -> bool {
         .filter(|t| t.owner_id == Some(me))
         .map(|t| t.id)
         .collect();
-    // 第 4 条：我经手的任务，子树从这里展开。
+    // 第 4 条：我经手的任务，子树从这里展开。需求关闭后（完成或失败）调度
+    // Agent 不再持有它，但它仍看得到这棵子树——刚发出去的子任务结束通知要能取。
     let roots: Vec<Id> = s
         .tasks
         .values()
         .filter(|t| {
-            manager_of(s, t.id) == Caller(Some(me)) || (t.assignee_id == Some(me) && is_held(t))
+            manager_of(s, t.id) == Caller(Some(me))
+                || (t.assignee_id == Some(me) && is_held(t))
+                || closed_scheduler_of(s, t.id) == Some(me)
         })
         .map(|t| t.id)
         .collect();
@@ -395,9 +407,26 @@ mod tests {
         // 需求还没被领取：没有调度 Agent。
         s.tasks.get_mut(&10).unwrap().state = TaskState::Queued;
         assert_eq!(scheduler_of(&s, 10), None);
-        // 需求结束了：也没有。
+        // 需求结束了：不再是调度者，但关闭前派出的调度 Agent 仍看得到子树
+        // （刚发出去的子任务结束通知要能取结果）。
         s.tasks.get_mut(&10).unwrap().state = TaskState::Done;
         assert_eq!(scheduler_of(&s, 10), None);
+        assert_eq!(closed_scheduler_of(&s, 10), Some(2));
+        assert!(
+            visible(&s, Caller(Some(2)), Target::Task(11)),
+            "需求关闭后调度 Agent 仍看得到子树"
+        );
+        s.tasks
+            .insert(13, task(13, None, Some(3), None, TaskState::Ready));
+        s.tasks
+            .insert(14, task(14, Some(13), Some(3), Some(3), TaskState::Running));
+        assert!(
+            !visible(&s, Caller(Some(2)), Target::Task(14)),
+            "别的需求下的任务不受影响"
+        );
+        // 没派过的（还没领取）没有关闭后的调度者。
+        s.tasks.get_mut(&10).unwrap().state = TaskState::Queued;
+        assert_eq!(closed_scheduler_of(&s, 10), None);
     }
 
     #[test]

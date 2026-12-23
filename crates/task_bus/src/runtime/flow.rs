@@ -574,6 +574,10 @@ fn raw_superior(s: &Snapshot, task_id: Id) -> Option<Id> {
         if held(parent) {
             return parent.assignee_id;
         }
+        // 需求刚关闭（完成或失败）时子任务仍归调度 Agent 取走（2026-12-23）。
+        if let Some(scheduler) = rules::closed_scheduler_of(s, id) {
+            return Some(scheduler);
+        }
         cur = parent.parent_id;
     }
     t.owner_id
@@ -1303,6 +1307,32 @@ mod tests {
         assert!(
             cancel(&s, 9, Caller(None), 1).is_err(),
             "操作者也不能取消进行中的"
+        );
+    }
+
+    #[test]
+    fn a_closed_requirements_subtask_is_collected_by_its_scheduler() {
+        let mut s = Snapshot::default();
+        for id in 1..=3 {
+            s.agents
+                .insert(id, agent(id, AgentOrigin::Joined, None, None));
+        }
+        let mut req = task(10, None, Some(1), Some(2), TaskState::Done);
+        req.task_type = TaskType::Req;
+        req.ended_time = Some(5);
+        s.tasks.insert(10, req);
+        let mut sub = task(11, Some(10), Some(1), Some(3), TaskState::Done);
+        sub.ended_time = Some(5);
+        s.tasks.insert(11, sub);
+        let taken = collect(&s, 11, Caller(Some(2)), 6)
+            .expect("需求关闭后调度 Agent 仍是子任务的上级")
+            .task()
+            .unwrap()
+            .clone();
+        assert_eq!(taken.collected_time, Some(6));
+        assert!(
+            collect(&s, 11, Caller(Some(1)), 6).is_none(),
+            "创建者不再替调度 Agent 取走子任务"
         );
     }
 

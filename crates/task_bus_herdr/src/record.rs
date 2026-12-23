@@ -7,7 +7,6 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::proto::Failure;
-use crate::settings::Kind;
 
 /// 一条终端记录。`hc get` 给全量，`hc ls` 只给一小部分；除了终端号和
 /// 状态，其他字段都可能缺。
@@ -52,6 +51,10 @@ pub struct Status {
     pub state: String,
     /// `blocked` 时是什么在拦：`permission`……
     pub kind: Option<String>,
+    /// 程序自报的 app 名（OSC 7501），裁剪形状里没有。
+    pub app: String,
+    /// 程序自报的标题（OSC 7501），裁剪形状里没有。
+    pub title: String,
 }
 
 impl<'de> Deserialize<'de> for Status {
@@ -61,7 +64,12 @@ impl<'de> Deserialize<'de> for Status {
     {
         match Value::deserialize(deserializer)? {
             // `hc ls` 裁剪的字符串形状：只有状态词。
-            Value::String(state) => Ok(Status { state, kind: None }),
+            Value::String(state) => Ok(Status {
+                state,
+                kind: None,
+                app: String::new(),
+                title: String::new(),
+            }),
             // `hc get` 的对象形状：逐字段取，缺的当没有。
             Value::Object(fields) => Ok(Status {
                 state: fields
@@ -73,6 +81,16 @@ impl<'de> Deserialize<'de> for Status {
                     .get("kind")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                app: fields
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                title: fields
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
             }),
             _ => Err(serde::de::Error::custom("status 得是字符串或对象")),
         }
@@ -105,37 +123,6 @@ impl Record {
             .and_then(|foreground| foreground.cwd.as_deref())
             .unwrap_or(&self.cwd)
     }
-
-    /// 这个终端跑的是哪一种 Agent：它的 `argv` 和某个种类的 `command`
-    /// 逐项相等、或者以它开头，就是那个种类。按名字升序找，取第一个
-    /// 命中的；`command` 为空的种类不命中。
-    pub fn kind_of<'a>(&self, kinds: &'a BTreeMap<String, Kind>) -> Option<&'a str> {
-        kinds
-            .iter()
-            .find(|(_, kind)| {
-                !kind.command.is_empty() && runs_the_command(&self.argv, &kind.command)
-            })
-            .map(|(name, _)| name.as_str())
-    }
-}
-
-/// `argv` 和 `command` 逐项相等，或者 `argv` 以 `command` 开头。第一个词
-/// 按文件名比：种类命令可能已经解析成绝对路径（插件按自己的 PATH 找的），
-/// 而终端里记的 `argv` 可能是裸程序名，或反过来。
-fn runs_the_command(argv: &[String], command: &[String]) -> bool {
-    if argv.len() < command.len() {
-        return false;
-    }
-    let same_program = |a: &str, b: &str| {
-        a == b
-            || std::path::Path::new(a)
-                .file_name()
-                .is_some_and(|name| std::path::Path::new(b).file_name() == Some(name))
-    };
-    let (Some(first), Some(program)) = (argv.first(), command.first()) else {
-        return false;
-    };
-    same_program(first, program) && argv[1..command.len()] == command[1..]
 }
 
 /// 把一条 `hc` 给的 JSON 解成 [`Record`]。终端号或状态缺失、不是字符串
@@ -173,16 +160,12 @@ pub fn label(instance: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use serde_json::json;
-
-    use crate::settings::Kind;
 
     use super::*;
 
     // 夹具是照 herdr-core 的记录类型抄的形状。
-    const GET: &str = r#"{"address":"t7","name":"review","labels":{"task-bus":"r2"},"argv":["mf","-m","glm-5.4"],"cwd":"/repo","keep":false,"state":"live","pid":4242,"exit_code":null,"signal":null,"reason":null,"created_ms":1765900000000,"finished_ms":null,"screen":"exact","cols":200,"rows":120,"identity":"ghostty","status":{"state":"working","app":"mf"},"status_ms":1765900000123,"turn":0,"reported":true,"title":"","parent":"t3","notify":false,"die_with_parent":true,"rm":false,"foreground":{"cwd":"/repo/src"}}"#;
+    const GET: &str = r#"{"address":"t7","name":"review","labels":{"task-bus":"r2"},"argv":["mf","-m","glm-5.4"],"cwd":"/repo","keep":false,"state":"live","pid":4242,"exit_code":null,"signal":null,"reason":null,"created_ms":1765900000000,"finished_ms":null,"screen":"exact","cols":200,"rows":120,"identity":"ghostty","status":{"state":"working","app":"mf","title":"myflicker"},"status_ms":1765900000123,"turn":0,"reported":true,"title":"","parent":"t3","notify":false,"die_with_parent":true,"rm":false,"foreground":{"cwd":"/repo/src"}}"#;
     const LIST: &str = r#"{"terminals":[{"address":"t7","name":"review","parent":"t3","state":"live","turn":0,"cwd":"/repo","status":"working","agent":"mf"},{"address":"t8","state":"finished","turn":1,"exit_code":0,"reason":"exited","cwd":"/repo"}],"hidden_finished":0}"#;
 
     #[test]
@@ -193,6 +176,11 @@ mod tests {
             (full.workdir(), full.parent.as_deref()),
             ("/repo/src", Some("t3"))
         );
+        let status = full.status.as_ref().unwrap();
+        assert_eq!(
+            (status.app.as_str(), status.title.as_str()),
+            ("mf", "myflicker")
+        );
         let rows = parse_list(&serde_json::from_str(LIST).unwrap()).unwrap();
         assert_eq!(
             (rows.len(), rows[1].reason.as_deref(), rows[1].live()),
@@ -202,6 +190,11 @@ mod tests {
             rows[0].argv.is_empty() && rows[0].labels.is_empty(),
             "hc ls 的记录不带 argv 和 labels"
         );
+        let trimmed = rows[0].status.as_ref().unwrap();
+        assert!(
+            trimmed.state == "working" && trimmed.app.is_empty() && trimmed.title.is_empty(),
+            "裁剪形状只有状态词"
+        );
         assert_eq!(
             parse_record(&json!({"address": "t7"})).unwrap_err().kind,
             "hc_failed"
@@ -209,39 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_belongs_to_the_kind_whose_command_it_runs() {
-        let kinds: BTreeMap<String, Kind> = serde_json::from_value(
-            json!({"mf-glm": {"summary": "", "command": ["mf", "-m", "glm-5.4"]}}),
-        )
-        .unwrap();
-        let runs = |argv: &[&str]| {
-            parse_record(&json!({"address": "t7", "state": "live", "argv": argv}))
-                .unwrap()
-                .kind_of(&kinds)
-        };
-        assert_eq!(runs(&["mf", "-m", "glm-5.4"]), Some("mf-glm"));
-        assert_eq!(
-            runs(&["mf", "-m", "glm-5.4", "--yolo"]),
-            Some("mf-glm"),
-            "种类命令后面还带参数也算"
-        );
-        assert_eq!(runs(&["/bin/zsh"]), None);
+    fn label_carries_the_instance() {
         assert_eq!(label("r2"), "task-bus=r2");
-    }
-
-    #[test]
-    fn a_resolved_command_still_recognizes_a_bare_program_name() {
-        let kinds: BTreeMap<String, Kind> = serde_json::from_value(
-            json!({"mf-glm": {"summary": "", "command": ["/Users/me/.myflicker/bin/mf", "-m", "glm-5.4"]}}),
-        )
-        .unwrap();
-        let runs = |argv: &[&str]| {
-            parse_record(&json!({"address": "t7", "state": "live", "argv": argv}))
-                .unwrap()
-                .kind_of(&kinds)
-        };
-        assert_eq!(runs(&["mf", "-m", "glm-5.4"]), Some("mf-glm"));
-        assert_eq!(runs(&["/other/mf", "-m", "glm-5.4"]), Some("mf-glm"));
-        assert_eq!(runs(&["/other/tool", "-m", "glm-5.4"]), None);
     }
 }

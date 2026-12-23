@@ -179,18 +179,39 @@ fn fake_hc_events_prints_a_snapshot_then_streams_finish_and_remove() {
 }
 
 #[test]
-fn identify_claims_configured_agents_and_ignores_shells_and_finished() {
+fn identify_claims_terminals_that_report_status_and_ignores_shells_and_finished() {
     let f = Fixture::new();
+    // t1：没在配置里出现过的程序，只要自己上报了状态就认领；argv 不参与识别。
     f.seed_terminal(
         "t1",
         Some("lead"),
-        &["mf", "-m", "glm-5.4"],
+        &["/bin/zsh", "-l"],
         "/repo",
         Some("idle"),
         true,
     );
+    // t2：活着但从没上报状态（普通 shell），不认领。
     f.seed_terminal("t2", None, &["/bin/zsh"], "/repo", None, true);
-    f.seed_terminal("t3", None, &["mf", "-m", "glm-5.4"], "/repo", None, false);
+    // t3：已结束的不认领，哪怕它上报过状态。
+    f.seed_terminal(
+        "t3",
+        None,
+        &["mf", "-m", "glm-5.4"],
+        "/repo",
+        Some("idle"),
+        false,
+    );
+    // t4：没起名、上报了状态，名字退到程序自报的 app。
+    f.seed_terminal(
+        "t4",
+        None,
+        &["/bin/zsh", "-l"],
+        "/repo",
+        Some("working"),
+        true,
+    );
+    // t5：命令正好是配置里的种类，但从没上报状态，也不认领（配置只管拉起）。
+    f.seed_terminal("t5", None, &["mf", "-m", "glm-5.4"], "/repo", None, true);
     let mut p = f.plugin();
     p.hello(&f.herdr_config_with(&[("mf-glm", &["mf", "-m", "glm-5.4"])]))
         .unwrap();
@@ -210,19 +231,29 @@ fn identify_claims_configured_agents_and_ignores_shells_and_finished() {
             ok["extra"]["tool"].as_str().unwrap(),
             ok["extra"]["command"].as_str().unwrap()
         ),
-        ("mf", "mf -m glm-5.4")
+        ("agent", "/bin/zsh -l")
     );
+    let unnamed = p
+        .call("identify", json!({"env": {"HC_TERMINAL_ID": "t4"}}))
+        .unwrap();
+    assert_eq!(unnamed["name"].as_str().unwrap(), "agent");
     assert_eq!(
         p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t2"}}))
             .unwrap()["none"],
         true,
-        "zsh 不是 Agent"
+        "没上报状态的 shell 不是 Agent"
     );
     assert_eq!(
         p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t3"}}))
             .unwrap()["none"],
         true,
         "已结束的不认领"
+    );
+    assert_eq!(
+        p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t5"}}))
+            .unwrap()["none"],
+        true,
+        "命令命中配置种类但没上报状态，也不认领"
     );
     assert_eq!(
         p.call("identify", json!({"env": {"HC_TERMINAL_ID": "t99"}}))

@@ -1,9 +1,9 @@
-# 发布工作流：`release/v*` 分支的 PR 合入 master 后自动构建双平台发布包并创建 GitHub Release。
+# 发布工作流：`release/v*` 分支的 PR 合入 master 后自动构建三平台发布包并创建 GitHub Release。
 #
 # 用法：
 #   1. 从 master 开 `release/vX.Y.Z` 分支，写版本说明 `docs/releases/vX.Y.Z.md`
 #      （第一行是 `# vX.Y.Z`，模板见 `docs/releases/README.md`）。
-#   2. 开 PR 合入 master。合并后本工作流校验版本说明、构建双平台发布包，
+#   2. 开 PR 合入 master。合并后本工作流校验版本说明、构建三平台发布包，
 #      在合并提交上自动打 tag `vX.Y.Z` 并创建 GitHub Release。
 #
 # 产物：task-bus-<版本>-<目标三元组>.tar.gz（内含 tbus、tbus-plugin-herdr、README、
@@ -85,6 +85,8 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             # Intel runner 交叉编译 arm64 产物：macos-latest（arm64）托管池容量紧张时会排队超时。
+            os: macos-26-intel
+          - target: x86_64-apple-darwin
             os: macos-26-intel
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest

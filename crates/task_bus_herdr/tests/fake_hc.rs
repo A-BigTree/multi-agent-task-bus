@@ -281,7 +281,7 @@ fn cmd_get(dir: &Path, args: &[&str]) {
 }
 
 /// `hc run --bg [--json] [--label k=v]… [--cwd d] [--name n] [--no-notify]
-/// [--no-parent] [--] <cmd…>`。
+/// [--parent p] [--no-parent] [--] <cmd…>`。
 fn cmd_run(dir: &Path, args: &[&str], caller: Option<String>) {
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     let mut cwd = std::env::current_dir()
@@ -290,6 +290,7 @@ fn cmd_run(dir: &Path, args: &[&str], caller: Option<String>) {
     let mut name: Option<String> = None;
     let mut notify = true;
     let mut inherit_parent = true;
+    let mut explicit_parent: Option<String> = None;
     let mut command: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -305,11 +306,12 @@ fn cmd_run(dir: &Path, args: &[&str], caller: Option<String>) {
             "--bg" | "--json" => {} // 固定开关，收下不做事
             "--no-notify" => notify = false,
             "--no-parent" => inherit_parent = false,
-            "--label" | "--cwd" | "--name" => {
+            "--parent" | "--label" | "--cwd" | "--name" => {
                 let Some(value) = args.get(i + 1).copied() else {
                     fail_json("invalid_params", &format!("{arg} needs a value"), "", 1);
                 };
                 match arg {
+                    "--parent" => explicit_parent = Some(value.to_owned()),
                     "--label" => match value.split_once('=') {
                         Some((key, val)) => {
                             labels.insert(key.to_owned(), val.to_owned());
@@ -382,7 +384,11 @@ fn cmd_run(dir: &Path, args: &[&str], caller: Option<String>) {
             1,
         );
     }
-    let parent = if inherit_parent { caller } else { None };
+    let parent = match explicit_parent {
+        Some(parent) => Some(parent),
+        None if inherit_parent => caller,
+        None => None,
+    };
     let now = now_ms();
     let addr;
     {

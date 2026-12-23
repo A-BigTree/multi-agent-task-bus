@@ -54,7 +54,7 @@ command = ["mf"]                # 启动这种 Agent 的命令；模型这类参
 start = ["--no-notify"]         # 透传给运行时的额外参数：拉起终端时不发通知
 ```
 
-`agent.<种类>` 可以配多段，`tbus agent create <种类>` 按名字取用。创建时给的 `--arg` 按先后接在种类的 `command` 后面，例如 `tbus agent create worker --cwd /repo --arg -m --arg glm-4.6` 拉起的就是 `mf -m glm-4.6`；值以 `-` 开头时写成 `--arg=-m`。总线自己只读 `command` 和 `detect`，这段里其余的键在握手时原样交给插件。`detect` 是给总线看的：它在插件握手之前就知道该看调用方环境里的哪个变量来认人——插件还没起来时，带着这个变量的调用方会收到报错，而不会被当成操作者。herdr 拉起的终端挂在「第一次启动总线的那个终端」之下（Herdr Desktop 中显示在它的子项），之后换了终端派活也不跟着换；想换身份，先 `tbus server stop`，再从新的终端里运行一次 `tbus`。`params.start = ["--no-notify"]` 关掉拉起时的通知提示。herdr-core 插件的完整配置（`hc` 的位置、Agent 种类、各功能的参数）见[技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)第 13 节。没有配置文件就是没有插件；第一条 `tbus` 命令会顺手把常驻进程拉起来。
+`agent.<种类>` 可以配多段，`tbus agent create <种类>` 按名字取用。创建时给的 `--arg` 按先后接在种类的 `command` 后面，例如 `tbus agent create worker --cwd /repo --arg -m --arg glm-4.6` 拉起的就是 `mf -m glm-4.6`；值以 `-` 开头时写成 `--arg=-m`。总线自己只读 `command` 和 `detect`，这段里其余的键在握手时原样交给插件。`detect` 是给总线看的：它在插件握手之前就知道该看调用方环境里的哪个变量来认人——插件还没起来时，带着这个变量的调用方会收到报错，而不会被当成操作者。herdr 拉起的终端挂在当前调用方终端之下（Herdr Desktop 中显示在它的子项）；调用方没有终端（比如直接连 socket 的操作者）就不挂父终端。`params.start = ["--no-notify"]` 关掉拉起时的通知提示。herdr-core 插件的完整配置（`hc` 的位置、Agent 种类、各功能的参数）见[技术设计](docs/superpowers/specs/2026-12-10-task-bus-design.md)第 13 节。没有配置文件就是没有插件；第一条 `tbus` 命令会顺手把常驻进程拉起来。
 
 herdr-core 插件在握手时会把 `agent.<种类>` 里不带 `/` 的程序名按自己的 PATH（继承自 `tbus` 常驻进程）解析成绝对路径再交给 `hc run`——herdr-core 的 core 进程常由 launchd 拉起，PATH 里没有用户 shell 的那些目录，写裸名 `mf` 也不会找不到；`register` 上报的种类命令与拉起时用的是同一份解析结果。
 

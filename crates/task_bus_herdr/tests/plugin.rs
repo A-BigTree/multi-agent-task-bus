@@ -273,7 +273,7 @@ fn start_passes_label_cwd_native_params_and_survives_name_collisions_and_cjk_nam
     let mut p = f.plugin_with_env(&[("HC_TERMINAL_ID", "t1")]);
     p.hello(&f.herdr_config_worker()).unwrap();
     // 第一次用正常名字
-    let r2 = p.call("start", json!({"instance": "r2", "kind": "worker", "name": "worker", "cwd": f.root_str(), "env": {}})).unwrap();
+    let r2 = p.call("start", json!({"instance": "r2", "kind": "worker", "name": "worker", "cwd": f.root_str(), "env": {"HC_TERMINAL_ID": "t1"}})).unwrap();
     let t2 = r2["runtime_id"].as_str().unwrap().to_owned();
     assert_eq!(r2["extra"]["params"], json!(["--no-notify"]));
     let rec = f.hc_json(&["get", "--json", &t2]);
@@ -284,7 +284,7 @@ fn start_passes_label_cwd_native_params_and_survives_name_collisions_and_cjk_nam
             rec["notify"].as_bool().unwrap()
         ),
         ("r2", "t1", false),
-        "原样继承环境挂在 t1 下，且带上了 --no-notify"
+        "挂在调用方终端 t1 下，且带上了 --no-notify"
     );
     // 同名第二个（Review Focus #1）：遇到 name_taken 去掉名字重试
     let r3 = p.call("start", json!({"instance": "r3", "kind": "worker", "name": "worker", "cwd": f.root_str(), "env": {}})).unwrap();
@@ -301,6 +301,41 @@ fn start_passes_label_cwd_native_params_and_survives_name_collisions_and_cjk_nam
         .unwrap_err()["kind"],
         "not_found"
     );
+}
+
+#[test]
+fn start_attaches_the_new_terminal_to_the_caller_not_the_terminal_that_started_the_plugin() {
+    let f = Fixture::new();
+    // 插件进程继承了 t19k 的环境，但眼下派活的是 t1f5 里的调用方。
+    let mut p = f.plugin_with_env(&[("HC_TERMINAL_ID", "t19k")]);
+    p.hello(&f.herdr_config_worker()).unwrap();
+    let attached = p
+        .call(
+            "start",
+            json!({"instance": "r2", "kind": "worker", "name": "w2", "cwd": f.root_str(), "env": {"HC_TERMINAL_ID": "t1f5"}}),
+        )
+        .unwrap()["runtime_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rec = f.hc_json(&["get", "--json", &attached]);
+    assert_eq!(
+        rec["parent"].as_str().unwrap(),
+        "t1f5",
+        "新终端挂在调用方终端下，而不是插件进程继承的 t19k"
+    );
+    // 调用方没有终端（操作者）：不挂到任何终端，更不挂到插件进程继承的那个。
+    let detached = p
+        .call(
+            "start",
+            json!({"instance": "r3", "kind": "worker", "name": "w3", "cwd": f.root_str(), "env": {}}),
+        )
+        .unwrap()["runtime_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rec = f.hc_json(&["get", "--json", &detached]);
+    assert!(rec["parent"].is_null(), "操作者建的终端不挂父终端");
 }
 
 #[test]

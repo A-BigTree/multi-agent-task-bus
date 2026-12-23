@@ -125,10 +125,25 @@ pub async fn start(state: &State, params: StartParams) -> Result<StartOk, Failur
     // 实际拉起的命令：种类自己的命令，接上创建时给的参数。
     let mut command = kind.command.clone();
     command.extend(params.args.iter().cloned());
+    // 新终端挂在调用方终端下；调用方没有终端就谁也不挂。不传的话 hc 会
+    // 默认挂在插件进程继承的终端（第一次启动总线的那个）下面。
+    let parent = params
+        .env
+        .get(ID_ENV)
+        .map(String::as_str)
+        .filter(|id| !id.is_empty());
     // 第一把带名字；撞了名就去掉名字再来一次。
-    let mut attempt = run_start(state, &label, &params.cwd, name.as_deref(), &command).await;
+    let mut attempt = run_start(
+        state,
+        &label,
+        &params.cwd,
+        parent,
+        name.as_deref(),
+        &command,
+    )
+    .await;
     if name.is_some() && matches!(&attempt, Err(failure) if failure.kind == "name_taken") {
-        attempt = run_start(state, &label, &params.cwd, None, &command).await;
+        attempt = run_start(state, &label, &params.cwd, parent, None, &command).await;
     }
     let value = attempt?;
     // stop 可能在拉起期间喊了停：立刻把刚建出的终端拆掉，回 gone。
@@ -169,13 +184,15 @@ pub async fn start(state: &State, params: StartParams) -> Result<StartOk, Failur
     })
 }
 
-/// 跑一次 `hc run --bg --json`：可选的名字在最前，然后是我们的标签和
-/// 工作目录，`--` 隔开种类自己的命令；配置里的原生参数由 [`Hc::argv`]
-/// 统一放在这一切之前，绝不会插进种类命令中间。
+/// 跑一次 `hc run --bg --json`：可选的名字在最前，然后是我们的标签、
+/// 工作目录和父终端（调用方终端号；没有就 `--no-parent`），`--` 隔开
+/// 种类自己的命令；配置里的原生参数由 [`Hc::argv`] 统一放在这一切之前，
+/// 绝不会插进种类命令中间。
 async fn run_start(
     state: &State,
     label: &str,
     cwd: &str,
+    parent: Option<&str>,
     name: Option<&str>,
     command: &[String],
 ) -> Result<Value, Failure> {
@@ -188,6 +205,13 @@ async fn run_start(
     args.push(label.to_owned());
     args.push("--cwd".to_owned());
     args.push(cwd.to_owned());
+    match parent {
+        Some(parent) => {
+            args.push("--parent".to_owned());
+            args.push(parent.to_owned());
+        }
+        None => args.push("--no-parent".to_owned()),
+    }
     args.push("--".to_owned());
     args.extend(command.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

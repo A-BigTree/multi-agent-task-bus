@@ -84,7 +84,8 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            # Intel runner 交叉编译 arm64 产物：macos-latest（arm64）托管池容量紧张时会排队超时。
+            os: macos-26-intel
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
     steps:

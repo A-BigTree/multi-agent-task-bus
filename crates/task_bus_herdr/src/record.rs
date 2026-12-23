@@ -119,9 +119,23 @@ impl Record {
     }
 }
 
-/// `argv` 和 `command` 逐项相等，或者 `argv` 以 `command` 开头。
+/// `argv` 和 `command` 逐项相等，或者 `argv` 以 `command` 开头。第一个词
+/// 按文件名比：种类命令可能已经解析成绝对路径（插件按自己的 PATH 找的），
+/// 而终端里记的 `argv` 可能是裸程序名，或反过来。
 fn runs_the_command(argv: &[String], command: &[String]) -> bool {
-    argv.len() >= command.len() && argv[..command.len()] == command[..]
+    if argv.len() < command.len() {
+        return false;
+    }
+    let same_program = |a: &str, b: &str| {
+        a == b
+            || std::path::Path::new(a)
+                .file_name()
+                .is_some_and(|name| std::path::Path::new(b).file_name() == Some(name))
+    };
+    let (Some(first), Some(program)) = (argv.first(), command.first()) else {
+        return false;
+    };
+    same_program(first, program) && argv[1..command.len()] == command[1..]
 }
 
 /// 把一条 `hc` 给的 JSON 解成 [`Record`]。终端号或状态缺失、不是字符串
@@ -213,5 +227,21 @@ mod tests {
         );
         assert_eq!(runs(&["/bin/zsh"]), None);
         assert_eq!(label("r2"), "task-bus=r2");
+    }
+
+    #[test]
+    fn a_resolved_command_still_recognizes_a_bare_program_name() {
+        let kinds: BTreeMap<String, Kind> = serde_json::from_value(
+            json!({"mf-glm": {"summary": "", "command": ["/Users/me/.myflicker/bin/mf", "-m", "glm-5.4"]}}),
+        )
+        .unwrap();
+        let runs = |argv: &[&str]| {
+            parse_record(&json!({"address": "t7", "state": "live", "argv": argv}))
+                .unwrap()
+                .kind_of(&kinds)
+        };
+        assert_eq!(runs(&["mf", "-m", "glm-5.4"]), Some("mf-glm"));
+        assert_eq!(runs(&["/other/mf", "-m", "glm-5.4"]), Some("mf-glm"));
+        assert_eq!(runs(&["/other/tool", "-m", "glm-5.4"]), None);
     }
 }

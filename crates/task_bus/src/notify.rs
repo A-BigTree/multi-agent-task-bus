@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{AgentState, Id, Task, TaskState, task_addr};
+use crate::model::{AgentState, Id, Task, TaskState, TaskType, task_addr};
 use crate::notice;
 use crate::runtime::rules;
 use crate::store::Snapshot;
@@ -137,8 +137,17 @@ pub(crate) fn reachable(s: &Snapshot, agent: Option<Id>) -> Option<Id> {
 }
 
 /// 要通知的上级：能联系上，而且不是执行方自己——任务派给自己时，结束了
-/// 不用再通知自己（2026-12-21）。
+/// 不用再通知自己（2026-12-21）。子任务所属需求已经关闭（最后一个子任务
+/// 结束时需求同一刻被推导为结束）时，子任务的结束通知仍归调度 Agent
+/// （2026-12-23）；调度 Agent 不在了就按原来的上级规则收敛。
 pub(crate) fn superior_to_notify(s: &Snapshot, t: &Task) -> Option<Id> {
+    if t.task_type != TaskType::Req
+        && let Some(scheduler) = rules::requirement_of(s, t.id)
+            .and_then(|req| rules::closed_scheduler_of(s, req))
+            .and_then(|id| reachable(s, Some(id)))
+    {
+        return (Some(scheduler) != t.assignee_id).then_some(scheduler);
+    }
     let to = reachable(s, rules::superior_of(s, t.id).0)?;
     (Some(to) != t.assignee_id).then_some(to)
 }
@@ -359,6 +368,71 @@ mod tests {
                 .notices
                 .iter()
                 .all(|n| n.kind != NoticeKind::Notes)
+        );
+    }
+
+    #[test]
+    fn a_task_claimed_without_any_note_does_not_notify_the_scheduler() {
+        let mut s = fixture();
+        let mut req = task(10, None, Some(1), Some(2), TaskState::Running);
+        req.task_type = TaskType::Req;
+        s.tasks.insert(10, req);
+        s.tasks
+            .insert(11, task(11, Some(10), Some(2), Some(3), TaskState::Running));
+        // 领取只留一条 running 的流转记录，没有任何附注。
+        let facts = BTreeMap::from([(
+            11,
+            Facts {
+                last_report_ms: Some(MIN),
+                last_note_ms: None,
+            },
+        )]);
+        assert!(
+            plan(&s, &facts, 2 * MIN, &limits())
+                .notices
+                .iter()
+                .all(|n| n.kind != NoticeKind::Notes),
+            "没有附注就不该发「有新的上报」"
+        );
+    }
+
+    #[test]
+    fn an_ended_requirements_subtask_still_reports_to_its_scheduler() {
+        let mut s = fixture();
+        let mut req = task(10, None, Some(1), Some(2), TaskState::Done);
+        req.task_type = TaskType::Req;
+        req.ended_time = Some(5 * MIN);
+        s.tasks.insert(10, req);
+        s.tasks
+            .insert(11, task(11, Some(10), Some(2), Some(3), TaskState::Done));
+        let notices = plan(&s, &BTreeMap::new(), 10 * MIN, &limits()).notices;
+        let to = |task: Id| {
+            notices
+                .iter()
+                .find(|n| n.task == task && n.kind == NoticeKind::Result)
+                .map(|n| n.agent)
+        };
+        assert_eq!(to(10), Some(1), "需求自己的结束通知发给创建者");
+        assert_eq!(
+            to(11),
+            Some(2),
+            "子任务结束仍通知调度 Agent，不回落给 owner"
+        );
+    }
+
+    #[test]
+    fn a_subtask_whose_scheduler_is_gone_is_not_sent_to_anyone() {
+        let mut s = fixture();
+        let mut req = task(10, None, Some(1), Some(2), TaskState::Done);
+        req.task_type = TaskType::Req;
+        s.tasks.insert(10, req);
+        s.tasks
+            .insert(11, task(11, Some(10), Some(2), Some(3), TaskState::Done));
+        s.agents.get_mut(&2).unwrap().state = AgentState::Gone;
+        let notices = plan(&s, &BTreeMap::new(), 10 * MIN, &limits()).notices;
+        assert!(
+            notices.iter().all(|n| n.task != 11),
+            "调度 Agent 不在了，按上级规则收敛成操作者，不送"
         );
     }
 

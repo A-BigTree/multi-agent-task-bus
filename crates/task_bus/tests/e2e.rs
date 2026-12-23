@@ -1419,15 +1419,111 @@ fn a_workers_note_reaches_the_scheduler_of_its_requirement() {
         &r2,
     ]);
     s.json_as(Some("t2"), &["task", "next"]);
+    // 刚领取、还没写附注：通知循环跑几个节拍也不该冒出「有新的上报」。
+    sleep(Duration::from_millis(500));
+    assert!(
+        !got(&s, "r1", "有新的上报"),
+        "领取任务本身不是上报：{:?}",
+        delivered_to(&s, "r1")
+    );
     s.json_as(Some("t2"), &["task", "note", "j2", "做到一半了"]);
     wait_until("调度 Agent 收到上报", || {
         got(&s, "r1", "j2 有新的上报，运行 tbus task notes j2 查看")
     });
+    sleep(Duration::from_millis(500));
+    assert_eq!(
+        delivered_to(&s, "r1")
+            .iter()
+            .filter(|d| d["text"].as_str().unwrap().contains("有新的上报"))
+            .count(),
+        1,
+        "一条附注只通知一次"
+    );
     assert!(
         !delivered_to(&s, "r2")
             .iter()
             .any(|d| d["text"].as_str().unwrap().contains("有新附注")),
         "执行方自己写的附注不会再通知它自己"
+    );
+}
+
+#[test]
+fn the_last_subtask_still_reports_to_its_scheduler_when_the_requirement_closes() {
+    let mut s = Session::new();
+    s.config("ok");
+    std::fs::write(s.fake_dir().join("agents"), "t1\nt2\nt3\nt4\n").unwrap();
+    s.as_terminal(Some("t1"));
+    let r2 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    let r3 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    let r4 = s.json(&["agent", "create", "echo", "--cwd", "/repo"]);
+    let t2 = r2["runtime_id"].as_str().unwrap().to_owned();
+    let t3 = r3["runtime_id"].as_str().unwrap().to_owned();
+    let t4 = r4["runtime_id"].as_str().unwrap().to_owned();
+    // r1 建需求 j1 派给 r4 当调度 Agent；r4 领取后建两个子任务 j2、j3 派给 r2、r3。
+    s.json(&[
+        "req",
+        "init",
+        "需求甲",
+        "--summary",
+        "s",
+        "--scheduler",
+        r4["id"].as_str().unwrap(),
+    ]);
+    s.json_as(Some(&t4), &["task", "next"]);
+    for (title, to) in [
+        ("子任务一", r2["id"].as_str().unwrap()),
+        ("子任务二", r3["id"].as_str().unwrap()),
+    ] {
+        s.json(&[
+            "task",
+            "add",
+            title,
+            "--summary",
+            "s",
+            "--under",
+            "j1",
+            "--to",
+            to,
+        ]);
+    }
+    s.json_as(Some(&t2), &["task", "next"]);
+    s.json_as(Some(&t3), &["task", "next"]);
+    // 调度 Agent 判定两个子任务都完成：最后一个子任务结束时需求同时关闭。
+    s.json_as(
+        Some(&t4),
+        &["task", "report", "j2", "done", "--result", "过了"],
+    );
+    s.json_as(
+        Some(&t4),
+        &["task", "report", "j3", "done", "--result", "好了"],
+    );
+    wait_until(
+        "调度 Agent 收到最后一个子任务的结束通知",
+        || got(&s, "r4", "j3「子任务二」完成，运行 tbus task get j3 取结果"),
+    );
+    wait_until("创建者收到需求完成通知", || {
+        got(&s, "r1", "j1「需求甲」完成，运行 tbus task get j1 取结果")
+    });
+    assert!(
+        !got(&s, "r1", "j3「子任务二」完成"),
+        "子任务的结束通知不回落给创建者：{:?}",
+        delivered_to(&s, "r1")
+    );
+    // 取走：j1 是需求的回执（创建者），j3 是子任务的回执（调度 Agent）。
+    assert_eq!(s.json(&["task", "get", "j1"])["collected"], true);
+    let j3_as_scheduler = s.json_as(Some(&t4), &["task", "get", "j3"]);
+    assert_eq!(
+        j3_as_scheduler["collected"], true,
+        "需求关闭后调度 Agent 仍然取得到子任务的结果：{j3_as_scheduler}"
+    );
+    sleep(Duration::from_millis(300));
+    assert_eq!(
+        delivered_to(&s, "r4")
+            .iter()
+            .filter(|d| d["text"].as_str().unwrap().contains("j3「子任务二」完成"))
+            .count(),
+        1,
+        "调度 Agent 取走之后不再重复通知"
     );
 }
 

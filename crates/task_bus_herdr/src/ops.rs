@@ -58,9 +58,10 @@ impl State {
     }
 }
 
-/// `identify`：看调用方环境里那个终端是不是我们的一种 Agent，是就认领。
-/// 不是自己的（没 ID、查不到、不是活着的、跑的不是配置里的种类）一律回
-/// `{"none": true}`，不算错。
+/// `identify`：看调用方环境里那个终端是不是一个 Agent，是就认领。
+/// 判断依据是终端里的程序自己用 OSC 7501 上报过状态（hc 记录的 `status`
+/// 非空）；配置里的种类只用于拉起，不参与识别。没 ID、查不到、不是活着
+/// 的、没上报状态的（普通 shell），一律回 `{"none": true}`，不算错。
 pub async fn identify(state: &State, params: IdentifyParams) -> Result<Value, Failure> {
     let none = || json!({"none": true});
     // 环境里没有 ID 或是空的：调用方就是个普通 shell，不认领。
@@ -81,19 +82,28 @@ pub async fn identify(state: &State, params: IdentifyParams) -> Result<Value, Fa
     if !record.live() {
         return Ok(none());
     }
-    let Some(kind) = record.kind_of(&state.settings.agent) else {
+    let Some(status) = record.status.as_ref() else {
         return Ok(none());
     };
-    // 认领：名字用终端自己的，没起名就用种类名；扩展里带上跑的工具和完整命令。
+    // 认领：名字用终端自己的，没起名就用程序自报的标题或 app；扩展里
+    // 带上工具和完整命令。
+    let tool = if status.app.is_empty() {
+        tool_of(record.argv.first())
+    } else {
+        status.app.clone()
+    };
+    let name = record
+        .name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| (!status.title.is_empty()).then(|| status.title.clone()))
+        .or_else(|| (!status.app.is_empty()).then(|| status.app.clone()))
+        .unwrap_or_else(|| tool.clone());
     let ok = IdentifyOk {
         runtime_id: record.address.clone(),
-        name: record
-            .name
-            .clone()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| kind.to_owned()),
+        name,
         cwd: record.workdir().to_owned(),
-        extra: json!({"tool": tool_of(record.argv.first()), "command": record.argv.join(" ")}),
+        extra: json!({"tool": tool, "command": record.argv.join(" ")}),
     };
     Ok(serde_json::to_value(ok).expect("IdentifyOk 总能变成 JSON"))
 }
